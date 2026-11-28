@@ -45,9 +45,24 @@
             default = null;
             example = "/home/user/my-flake";
             description = ''
-              Path to the flake nh should operate on, used for both
+              Path or flake reference nh should operate on, used for both
               `programs.nh.flake` (NixOS) and `programs.nh.darwinFlake`
               (nix-darwin). Left unset (null) if not provided.
+
+              May be a remote flake reference such as
+              `git+ssh://git@github.com/owner/repo`; see `alwaysRefresh`.
+            '';
+          };
+
+          alwaysRefresh = lib.mkOption {
+            type = lib.types.bool;
+            default = cfg.nh.flakePath != null && !lib.hasPrefix "/" cfg.nh.flakePath;
+            defaultText = lib.literalMD "`true` when `flakePath` is set and is not an absolute local path";
+            description = ''
+              Set `tarball-ttl = 0` in the user's nix.conf, so a remote
+              `flakePath` is re-resolved on every `nh` run instead of being
+              served from Nix's fetcher cache (1 hour by default). This is
+              the declarative equivalent of `nh os switch -- --refresh`.
             '';
           };
         };
@@ -64,6 +79,10 @@
             enable = true;
             extraArgs = "--keep-since 4d --keep 3";
           };
+        };
+
+        nix.settings = lib.mkIf (cfg.nh.enable && cfg.nh.alwaysRefresh) {
+          tarball-ttl = 0;
         };
 
       };
