@@ -208,10 +208,10 @@
         mcp.homeAssistant = {
           enable = lib.mkEnableOption ''
             Home Assistant's built-in MCP server (the `mcp_server` integration)
-            for Claude Code, as the `home-assistant` server. Sign-in is OAuth:
-            run `/mcp` (or `claude mcp login`) once, so no token is configured
-            here. Which AI tool sets it exposes, and read-only mode, are set in
-            Home Assistant under Settings > System > AI'';
+            for Claude Code, as the `home-assistant` server. Without `tokenFile`
+            it signs in with OAuth (run `/mcp` once). Which AI tool sets it
+            exposes, and read-only mode, are set in Home Assistant under
+            Settings > System > AI'';
 
           url = lib.mkOption {
             type = lib.types.str;
@@ -221,6 +221,19 @@
               the main URL (`/api/mcp`) or an individual one such as
               `/api/mcp/assist`. Claude Code needs HTTPS, and the host should
               match Home Assistant's internal or external URL for OAuth.
+            '';
+          };
+
+          tokenFile = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+            example = "/run/user/1000/secrets/home_assistant_token";
+            description = ''
+              Path to a file holding a Home Assistant long-lived access token.
+              When set, Claude Code gets the Authorization header from a
+              headersHelper that reads this file at runtime, so the token never
+              enters the Nix store and no OAuth sign-in is needed. Secret-manager
+              agnostic: point it at a sops-nix/agenix path or any other file.
             '';
           };
         };
@@ -427,6 +440,16 @@
               home-assistant = {
                 type = "http";
                 inherit (cfg.mcp.homeAssistant) url;
+              }
+              // lib.optionalAttrs (cfg.mcp.homeAssistant.tokenFile != null) {
+                # Claude Code runs this for each connection and sends the JSON
+                # object it prints as request headers.
+                headersHelper = toString (
+                  pkgs.writeShellScript "home-assistant-mcp-headers" ''
+                    token=$(< ${lib.escapeShellArg cfg.mcp.homeAssistant.tokenFile})
+                    printf '{"Authorization": "Bearer %s"}' "$token"
+                  ''
+                );
               };
             }
             // lib.optionalAttrs cfg.mcp.grafana.enable {

@@ -59,6 +59,7 @@
           crann.ai-utils.mcp.homeAssistant = {
             enable = true;
             url = "https://homeassistant.example.invalid/api/mcp";
+            tokenFile = "/run/secrets/home_assistant_token";
           };
           crann.ai-utils.mcp.zlib = {
             enable = true;
