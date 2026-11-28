@@ -10,6 +10,24 @@
     let
       cfg = config.crann.ai-utils;
 
+      # Appended to programs.claude-code.context when the Home Assistant MCP
+      # server is enabled, so sessions use it instead of SSH or hand-written
+      # API calls. Generic: who the token belongs to and which tool sets are
+      # exposed are decided in Home Assistant.
+      homeAssistantContext = ''
+        ## Home Assistant MCP
+
+        The `home-assistant` MCP server (tools named
+        `mcp__plugin_hm_home-assistant__*`) is Home Assistant's own MCP server
+        (the `mcp_server` integration). Use it for Home Assistant work (states,
+        templates, history, logs, config entries, actions and devices) before
+        SSH, the Supervisor API or hand-written REST/websocket calls. It acts
+        with the permissions of the Home Assistant user it signs in as, and
+        its actions take effect immediately: confirm anything with physical
+        or lasting side effects first. Websocket-only admin commands (users,
+        discovery flows, Assist pipelines) aren't covered by it.
+      '';
+
       # Appended to programs.claude-code.context when claude-obsidian is
       # enabled. Stays generic/portable (no vault path, no methodology mode)
       # since those are per-vault choices, not something crann can assume for
@@ -395,12 +413,16 @@
         programs.claude-code = {
           enable = cfg.claude-code.enable;
           package = cfg.claude-code.package;
-          context = lib.mkIf (cfg.claude-code.context != null || cfg.claude-obsidian.enable) (
-            lib.concatStringsSep "\n---\n" (
-              lib.optional (cfg.claude-code.context != null) cfg.claude-code.context
-              ++ lib.optional cfg.claude-obsidian.enable claudeObsidianContext
-            )
-          );
+          context =
+            lib.mkIf
+              (cfg.claude-code.context != null || cfg.claude-obsidian.enable || cfg.mcp.homeAssistant.enable)
+              (
+                lib.concatStringsSep "\n---\n" (
+                  lib.optional (cfg.claude-code.context != null) cfg.claude-code.context
+                  ++ lib.optional cfg.claude-obsidian.enable claudeObsidianContext
+                  ++ lib.optional cfg.mcp.homeAssistant.enable homeAssistantContext
+                )
+              );
           # Attrset form (requires home-manager's newer either(attrsOf, listOf)
           # plugins type). Gives the plugin directory a stable name instead of
           # the list form's hash-derived store path name.
