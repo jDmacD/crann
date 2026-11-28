@@ -205,6 +205,26 @@
           };
         };
 
+        mcp.homeAssistant = {
+          enable = lib.mkEnableOption ''
+            Home Assistant's built-in MCP server (the `mcp_server` integration)
+            for Claude Code, as the `home-assistant` server. Sign-in is OAuth:
+            run `/mcp` (or `claude mcp login`) once, so no token is configured
+            here. Which AI tool sets it exposes, and read-only mode, are set in
+            Home Assistant under Settings > System > AI'';
+
+          url = lib.mkOption {
+            type = lib.types.str;
+            example = "https://homeassistant.example.com/api/mcp";
+            description = ''
+              The MCP URL Home Assistant shows under Settings > System > AI:
+              the main URL (`/api/mcp`) or an individual one such as
+              `/api/mcp/assist`. Claude Code needs HTTPS, and the host should
+              match Home Assistant's internal or external URL for OAuth.
+            '';
+          };
+        };
+
         mcp.zlib = {
           enable = lib.mkEnableOption ''
             the Z-Library MCP server (`zlib mcp` from heartleo/zlib) for Claude
@@ -402,6 +422,12 @@
                     lib.optionalAttrs (z.proxy != null) { ZLIB_PROXY = z.proxy; }
                     // lib.optionalAttrs (z.allowedDir != null) { ZLIB_DOWNLOAD_DIR = z.allowedDir; };
                 };
+            }
+            // lib.optionalAttrs cfg.mcp.homeAssistant.enable {
+              home-assistant = {
+                type = "http";
+                inherit (cfg.mcp.homeAssistant) url;
+              };
             }
             // lib.optionalAttrs cfg.mcp.grafana.enable {
               grafana = {
