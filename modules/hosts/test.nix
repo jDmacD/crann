@@ -56,6 +56,11 @@
             url = "https://grafana.example.invalid";
             tokenFile = "/run/secrets/grafana_mcp_token";
           };
+          crann.ai-utils.mcp.homeAssistant = {
+            enable = true;
+            url = "https://homeassistant.example.invalid/api/mcp";
+            tokenFile = "/run/secrets/home_assistant_token";
+          };
           crann.ai-utils.mcp.zlib = {
             enable = true;
             proxy = "http://proxy.example.invalid:8888";
