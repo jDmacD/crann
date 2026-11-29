@@ -132,6 +132,39 @@
         } $out/hooks/hooks.json
       '';
 
+      # PreToolUse hook on Bash that denies commands which could print a secret
+      # into the transcript (see packages/secret-guard). A managed plugin, like
+      # claude-obsidian-guard, so ~/.claude/settings.json stays mutable.
+      secretGuardConfig = pkgs.writers.writeJSON "secret-guard.json" {
+        inherit (cfg.secretGuard) extraSecretPaths extraSourcePatterns extraNeutralizers;
+      };
+      secretGuardPlugin = pkgs.runCommand "secret-guard-plugin" { } ''
+        mkdir -p $out/.claude-plugin $out/hooks
+        cp ${
+          pkgs.writers.writeJSON "plugin.json" {
+            name = "secret-guard";
+            version = "1.0.0";
+            description = "Blocks Bash commands that could print a secret into the transcript";
+          }
+        } $out/.claude-plugin/plugin.json
+        cp ${
+          pkgs.writers.writeJSON "hooks.json" {
+            hooks.PreToolUse = [
+              {
+                matcher = "Bash";
+                hooks = [
+                  {
+                    type = "command";
+                    command = "${lib.getExe cfg.secretGuard.package} --config ${secretGuardConfig}";
+                    timeout = 10;
+                  }
+                ];
+              }
+            ];
+          }
+        } $out/hooks/hooks.json
+      '';
+
       claudeObsidianContext = ''
         ## claude-obsidian
 
@@ -419,6 +452,54 @@
           };
         };
 
+        secretGuard = {
+          enable = lib.mkOption {
+            type = lib.types.bool;
+            default = true;
+            description = ''
+              Whether to install the secret-guard hook: a Claude Code PreToolUse
+              hook on Bash that denies commands which read a secret (sops -d,
+              bws secret get/list, secretspec get/export, decrypted secret files,
+              /proc/<pid>/environ, kubectl secret output) and could print it into
+              the transcript, e.g. by capturing, piping to head/cat, echoing, or
+              redirecting stdout while also piping it (zsh MULTIOS). Checking by
+              exit code, length or hash, and passing the value straight into a
+              command, stay allowed. It reads only the command text, so it guards
+              against mistakes rather than being a security boundary.
+            '';
+          };
+
+          package = lib.mkOption {
+            type = lib.types.package;
+            # crann's own package, via withSystem rather than inputs.self.
+            default = withSystem pkgs.stdenv.hostPlatform.system (
+              { config, ... }: config.packages.secret-guard
+            );
+            defaultText = lib.literalExpression "crann.packages.\${system}.secret-guard";
+            description = "The secret-guard package.";
+          };
+
+          extraSecretPaths = lib.mkOption {
+            type = lib.types.listOf lib.types.str;
+            default = [ ];
+            example = [ "\\.password-store/" ];
+            description = "Extra regexes for paths whose contents are secrets (added to sops-nix/secrets, /run/secrets, /proc/*/environ and ~/.config/bws/state).";
+          };
+
+          extraSourcePatterns = lib.mkOption {
+            type = lib.types.listOf lib.types.str;
+            default = [ ];
+            example = [ "^pass show\\b" ];
+            description = "Extra regexes, matched against a command's program and arguments, for commands whose output is a secret.";
+          };
+
+          extraNeutralizers = lib.mkOption {
+            type = lib.types.listOf lib.types.str;
+            default = [ ];
+            description = "Extra programs whose output doesn't reveal their input (like sha256sum or wc).";
+          };
+        };
+
         claude-obsidian = {
           enable = lib.mkEnableOption "the claude-obsidian plugin and its vault CLI";
 
@@ -474,14 +555,18 @@
           # Attrset form (requires home-manager's newer either(attrsOf, listOf)
           # plugins type). Gives the plugin directory a stable name instead of
           # the list form's hash-derived store path name.
-          plugins = lib.mkIf cfg.claude-obsidian.enable (
-            {
-              claude-obsidian = cfg.claude-obsidian.source;
-            }
-            // lib.optionalAttrs cfg.claude-obsidian.blockRawVaultWrites {
-              claude-obsidian-guard = guardPlugin;
-            }
-          );
+          plugins =
+            lib.optionalAttrs cfg.claude-obsidian.enable (
+              {
+                claude-obsidian = cfg.claude-obsidian.source;
+              }
+              // lib.optionalAttrs cfg.claude-obsidian.blockRawVaultWrites {
+                claude-obsidian-guard = guardPlugin;
+              }
+            )
+            // lib.optionalAttrs cfg.secretGuard.enable {
+              secret-guard = secretGuardPlugin;
+            };
           mcpServers =
             lib.optionalAttrs cfg.mcp.zlib.enable {
               zlib =
