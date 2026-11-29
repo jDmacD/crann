@@ -10,6 +10,33 @@
     let
       cfg = config.crann.ai-utils;
 
+      # claude-code with CLAUDE_CODE_SHELL defaulting to cfg.claude-code.shell.
+      # --set-default, so an explicit CLAUDE_CODE_SHELL in the environment wins.
+      # makeWrapper points at the original store path rather than moving the
+      # symlink, since the package already ships its own bin/.claude-wrapped.
+      claudeCodePackage =
+        if cfg.claude-code.shell == null then
+          cfg.claude-code.package
+        else
+          pkgs.symlinkJoin {
+            name = "claude-code-shell-${cfg.claude-code.package.version or "wrapped"}";
+            paths = [ cfg.claude-code.package ];
+            nativeBuildInputs = [ pkgs.makeWrapper ];
+            postBuild = ''
+              rm $out/bin/claude
+              makeWrapper ${lib.getExe' cfg.claude-code.package "claude"} $out/bin/claude \
+                --set-default CLAUDE_CODE_SHELL ${lib.escapeShellArg cfg.claude-code.shell}
+            '';
+            inherit (cfg.claude-code.package) meta;
+            # home-manager's claude-code module reads package.version to pick how
+            # it loads plugins, so the wrapper keeps it.
+            passthru =
+              (cfg.claude-code.package.passthru or { })
+              // lib.optionalAttrs (cfg.claude-code.package ? version) {
+                inherit (cfg.claude-code.package) version;
+              };
+          };
+
       # Appended to programs.claude-code.context when the Home Assistant MCP
       # server is enabled, so sessions use it instead of SSH or hand-written
       # API calls. Generic: who the token belongs to and which tool sets are
@@ -174,6 +201,27 @@
             default = inputs.llm-agents.packages.${pkgs.stdenv.hostPlatform.system}.claude-code;
             defaultText = lib.literalExpression "inputs.llm-agents.packages.\${system}.claude-code";
             description = "The claude-code package to use.";
+          };
+
+          shell = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = lib.getExe pkgs.bashInteractive;
+            defaultText = lib.literalExpression "lib.getExe pkgs.bashInteractive";
+            example = lib.literalExpression "lib.getExe pkgs.zsh";
+            description = ''
+              Shell that Claude Code's Bash tool runs commands in, set through
+              CLAUDE_CODE_SHELL (a default, so an explicit CLAUDE_CODE_SHELL in the
+              environment still wins). null leaves Claude Code on the login shell.
+
+              Defaults to bash because the commands Claude writes are bash idioms.
+              Under zsh they can misbehave: MULTIOS copies output redirected to
+              /dev/null into a pipe as well (`cmd 2>&1 >/dev/null | ...` captures
+              stdout too, which once printed a decrypted secret), unquoted variables
+              aren't word-split, and an unmatched glob is an error (NOMATCH).
+              Claude Code reads the shell's own startup files, so the user's bash
+              config (e.g. home-manager's programs.bash) supplies PATH and session
+              variables.
+            '';
           };
 
           context = lib.mkOption {
@@ -412,7 +460,7 @@
 
         programs.claude-code = {
           enable = cfg.claude-code.enable;
-          package = cfg.claude-code.package;
+          package = claudeCodePackage;
           context =
             lib.mkIf
               (cfg.claude-code.context != null || cfg.claude-obsidian.enable || cfg.mcp.homeAssistant.enable)
