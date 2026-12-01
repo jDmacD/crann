@@ -22,7 +22,7 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     noctalia = {
-      url = "github:noctalia-dev/noctalia?rev=9821cc37407a6e74579c0dd99533aa8d6d11740e";
+      url = "github:noctalia-dev/noctalia?rev=59732700ac17de2dcebe1144bf2926830c2ae836";
       inputs.nixpkgs.follows = "nixpkgs";
     };
     stylix = {
