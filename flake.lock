@@ -128,17 +128,17 @@
     "claude-obsidian": {
       "flake": false,
       "locked": {
-        "lastModified": 1792687628,
-        "narHash": "sha256-zjOVb1apdLoxGTrUNrTHZDAv8jGPRuFRs28snl9bBn4=",
+        "lastModified": 1796329643,
+        "narHash": "sha256-TdqCEEnqfepaOryoP5DceO5ZhDc0GQKU4/kP6AwaX44=",
         "owner": "AgriciDaniel",
         "repo": "claude-obsidian",
-        "rev": "2e545563172f97f02ecaaaab376ceea1246a0583",
+        "rev": "c4caf861f34bb53a6ee427b3722775e9a6122334",
         "type": "github"
       },
       "original": {
         "owner": "AgriciDaniel",
         "repo": "claude-obsidian",
-        "rev": "2e545563172f97f02ecaaaab376ceea1246a0583",
+        "rev": "c4caf861f34bb53a6ee427b3722775e9a6122334",
         "type": "github"
       }
     },
