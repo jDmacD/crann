@@ -5,7 +5,7 @@
     flake-parts.url = "github:hercules-ci/flake-parts?rev=63bf28d1422cb81de4e64a29cb4c7b92ca5d97fc";
     import-tree.url = "github:vic/import-tree?rev=eb1b52eaecc57f7c136d07ae8a93e724dfecac46";
 
-    multiverse.url = "github:fzakaria/nixpkgs-multiverse?rev=d768680cbac0a7d2b975b118f92c84405daf6297";
+    multiverse.url = "github:fzakaria/nixpkgs-multiverse?rev=d945039c266008275528dc6701c0504829a01012";
 
     treefmt-nix = {
       url = "github:numtide/treefmt-nix?rev=6a8b297e5511e51b6da5b6c72de8ff85aba1dcaf";
