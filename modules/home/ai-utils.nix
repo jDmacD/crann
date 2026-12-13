@@ -262,6 +262,29 @@
             default = null;
             description = "Extra text passed through to programs.claude-code.context (e.g. machine- or network-specific notes). Unset by default so this module stays portable.";
           };
+
+          browser = {
+            enable = lib.mkEnableOption ''
+              a Chromium-based browser for Claude Code's browser integration
+              (`/chrome`, the Claude in Chrome extension). Claude Code writes its
+              native messaging manifest into the browser's own config directory
+              (e.g. ~/.config/vivaldi/NativeMessagingHosts/) at runtime, so this
+              module installs only the browser and leaves that directory unmanaged.
+              The extension itself is installed from the Chrome Web Store'';
+
+            package = lib.mkOption {
+              type = lib.types.package;
+              default = pkgs.vivaldi;
+              defaultText = lib.literalExpression "pkgs.vivaldi";
+              example = lib.literalExpression "pkgs.google-chrome";
+              description = ''
+                The browser to install. Anthropic officially supports Google Chrome
+                and Microsoft Edge; Claude Code also detects the extension in other
+                Chromium browsers (Vivaldi, Brave, Opera). Vivaldi is unfree, so the
+                consumer's nixpkgs must allow unfree packages.
+              '';
+            };
+          };
         };
 
         mcp.grafana = {
@@ -631,6 +654,9 @@
 
         home.packages =
           cfg.extraPackages
+          ++ lib.optional (
+            cfg.claude-code.enable && cfg.claude-code.browser.enable
+          ) cfg.claude-code.browser.package
           ++ lib.optionals cfg.claude-obsidian.enable [
             cfg.claude-obsidian.python.package
             # The plugin is linked under a hash-named store path that moves on

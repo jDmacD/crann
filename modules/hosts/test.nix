@@ -51,6 +51,7 @@
           crann.vscode.enable = true;
           crann.ai-utils.enable = true;
           crann.ai-utils.claude-obsidian.enable = true;
+          crann.ai-utils.claude-code.browser.enable = true;
           crann.ai-utils.mcp.grafana = {
             enable = true;
             url = "https://grafana.example.invalid";
