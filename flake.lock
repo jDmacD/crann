@@ -333,17 +333,17 @@
     },
     "multiverse": {
       "locked": {
-        "lastModified": 1797154091,
-        "narHash": "sha256-AtwDryheUil6bXPiEJS+qEper58pOpk9i6pCN78WjIQ=",
+        "lastModified": 1797341177,
+        "narHash": "sha256-l05OzP5J2UttvxfRuq0oz+8L3DrPJVS+qRsfn73pNqU=",
         "owner": "fzakaria",
         "repo": "nixpkgs-multiverse",
-        "rev": "45533758712dafda536ce39b40a868b5f330fd8f",
+        "rev": "ce29c83286b622a95c76a2d7a39fa7cac4cc9014",
         "type": "github"
       },
       "original": {
         "owner": "fzakaria",
         "repo": "nixpkgs-multiverse",
-        "rev": "45533758712dafda536ce39b40a868b5f330fd8f",
+        "rev": "ce29c83286b622a95c76a2d7a39fa7cac4cc9014",
         "type": "github"
       }
     },
