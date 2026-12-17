@@ -1,6 +1,7 @@
 # k3s, NixOS-class module. A single k3s node — server (control-plane) or
 # agent (worker) — selected via `crann.k3s.role`, with the firewall holes,
-# join-token secret, and Ceph/Rook storage prerequisites both roles need.
+# join-token secret, and the NFS client and Ceph/Rook storage prerequisites
+# both roles need.
 #
 # Ported from two fleets that had each grown a near-duplicate copy of this:
 # one selected the role from a hardcoded hostname, the other hardcoded a
@@ -189,6 +190,16 @@
           default = true;
           description = "Bind-mount /lib/modules and enable nbd — required for Ceph/Rook storage on this node.";
         };
+
+        nfs.enable = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+          description = ''
+            Install the NFS client (`mount.nfs`, rpcbind) so kubelet can mount
+            pods' `nfs` volumes. Without it the mount fails with "mount program
+            didn't pass remote address".
+          '';
+        };
       };
 
       config = lib.mkIf cfg.enable (
@@ -241,6 +252,9 @@
               );
             };
           }
+          (lib.mkIf cfg.nfs.enable {
+            boot.supportedFilesystems.nfs = true;
+          })
           (lib.mkIf cfg.ceph.enable {
             fileSystems."/lib/modules" = {
               device = "/run/booted-system/kernel-modules/lib/modules";
