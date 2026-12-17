@@ -44,7 +44,7 @@
       inputs.treefmt-nix.follows = "treefmt-nix";
     };
     claude-obsidian = {
-      url = "github:AgriciDaniel/claude-obsidian?rev=c4caf861f34bb53a6ee427b3722775e9a6122334";
+      url = "github:AgriciDaniel/claude-obsidian?rev=fa71569952a20445cf2b46a35812e593fe7da8f8";
       flake = false;
     };
   };
