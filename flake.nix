@@ -30,7 +30,7 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     llm-agents = {
-      url = "github:numtide/llm-agents.nix?rev=fe23bbbc3df0bccf203d3ed8117749e563c7956b";
+      url = "github:numtide/llm-agents.nix?rev=2e706c66d91674e7c2fb5de9dcfa934e5549c054";
       inputs.nixpkgs.follows = "nixpkgs";
     };
     optnix = {
