@@ -13,7 +13,7 @@
     };
 
     home-manager = {
-      url = "github:nix-community/home-manager?rev=6249d08823f93dc35cb6fdfaeab58acce9de216a";
+      url = "github:nix-community/home-manager?rev=3c830b3ed879d0919da958ec9f3e30ab54e736bc";
       inputs.nixpkgs.follows = "nixpkgs";
     };
     niri = {
