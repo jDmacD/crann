@@ -29,6 +29,13 @@
 # kubelet's default `memory.available<100Mi`; `crann.k3s.evictionHard`
 # restores it (see the option for why it is a CLI flag).
 #
+# `crann.k3s.gracefulShutdown` turns on the kubelet's graceful node shutdown.
+# Without it a `poweroff` stops k3s.service, whose KillMode=process leaves the
+# containers running until systemd's final sweep kills them, in no particular
+# order and possibly after the network and NFS mounts have gone. With it the
+# kubelet holds a logind delay lock and terminates pods, each with its own grace
+# period, before the shutdown goes on, so a single-node reboot needs no drain.
+#
 # `crann.k3s.registries` is k3s's registries.yaml as Nix. It is written to the
 # store and passed with `--private-registry` rather than placed in /etc, so a
 # change alters ExecStart and restarts k3s on switch (k3s reads it only at
@@ -52,6 +59,16 @@
       # Python closure isn't cached for overlaid nixpkgs (the nix-pi Pi 5 hosts
       # built it from source on first deploy).
       registriesFile = pkgs.writeText "registries.yaml" (builtins.toJSON cfg.registries);
+      # k3s's kubelet drop-in directory (`--config-dir`), under the default data dir.
+      kubeletDropInDir = "/var/lib/rancher/k3s/agent/etc/kubelet.conf.d";
+      shutdownDropIn = pkgs.writeText "50-crann-graceful-shutdown.conf" (
+        builtins.toJSON {
+          apiVersion = "kubelet.config.k8s.io/v1beta1";
+          kind = "KubeletConfiguration";
+          shutdownGracePeriod = "${toString cfg.gracefulShutdown.gracePeriod}s";
+          shutdownGracePeriodCriticalPods = "${toString cfg.gracefulShutdown.criticalPodsGracePeriod}s";
+        }
+      );
       # "1.35.9+k3s1" -> "k3s_1_35", the nixpkgs attribute for that minor line.
       attr = "k3s_" + lib.replaceStrings [ "." ] [ "_" ] (lib.versions.majorMinor cfg.version);
       # `%%` because the flags end up in ExecStart, where `%` is a systemd specifier.
@@ -145,6 +162,41 @@
           '';
         };
 
+        gracefulShutdown = {
+          enable = lib.mkOption {
+            type = lib.types.bool;
+            default = true;
+            description = ''
+              The kubelet's graceful node shutdown: on poweroff or reboot it
+              terminates pods, each with its own grace period, before the
+              system goes down. Writes the grace periods to a kubelet drop-in
+              after k3s's own (which sets them to 0s) and logind's
+              `InhibitDelayMaxSec` to match.
+            '';
+          };
+
+          gracePeriod = lib.mkOption {
+            type = lib.types.ints.positive;
+            default = 120;
+            description = ''
+              Seconds the shutdown is delayed for all pods together
+              (`shutdownGracePeriod`). A pod gets the smaller of its own
+              `terminationGracePeriodSeconds` and this minus
+              `criticalPodsGracePeriod`.
+            '';
+          };
+
+          criticalPodsGracePeriod = lib.mkOption {
+            type = lib.types.ints.unsigned;
+            default = 30;
+            description = ''
+              Seconds of `gracePeriod` kept for critical pods
+              (`system-cluster-critical`, `system-node-critical`), which stop
+              after the others (`shutdownGracePeriodCriticalPods`).
+            '';
+          };
+        };
+
         registries = lib.mkOption {
           type = (pkgs.formats.json { }).type;
           default = { };
@@ -211,6 +263,12 @@
                 message = "crann.k3s: serverAddr must be set when role is \"agent\".";
               }
               {
+                assertion =
+                  cfg.gracefulShutdown.enable
+                  -> cfg.gracefulShutdown.criticalPodsGracePeriod < cfg.gracefulShutdown.gracePeriod;
+                message = "crann.k3s: gracefulShutdown.criticalPodsGracePeriod must be less than gracePeriod.";
+              }
+              {
                 assertion = cfg.tokenFile != null;
                 message = "crann.k3s: tokenFile must be set to the cluster join token's path.";
               }
@@ -252,6 +310,20 @@
               );
             };
           }
+          (lib.mkIf cfg.gracefulShutdown.enable {
+            # The grace periods are kubelet config only (the CLI flags are gone),
+            # and k3s's own drop-in, 00-k3s-defaults.conf, sets both to 0s. Drop-ins
+            # override the --config file, so nixpkgs' services.k3s.gracefulNodeShutdown
+            # (passed as --kubelet-arg=config=) would lose to it. A drop-in that sorts
+            # after k3s's wins. Installed before each start, since k3s creates the
+            # directory; a change alters ExecStartPre and restarts k3s on switch.
+            systemd.services.k3s.preStart = ''
+              install -D -m 0600 ${shutdownDropIn} ${kubeletDropInDir}/50-crann-graceful-shutdown.conf
+            '';
+            # logind caps a delay lock at InhibitDelayMaxSec (default 5 s). The
+            # kubelet would otherwise write its own logind.conf.d drop-in.
+            services.logind.settings.Login.InhibitDelayMaxSec = cfg.gracefulShutdown.gracePeriod;
+          })
           (lib.mkIf cfg.nfs.enable {
             boot.supportedFilesystems.nfs = true;
           })
