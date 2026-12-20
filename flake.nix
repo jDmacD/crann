@@ -18,7 +18,7 @@
     };
     niri = {
       # url = "github:sodiboo/niri-flake?rev=21777ada91b8b0d91a61c78294467eed232db936";
-      url = "github:epireyn/niri-flake?rev=871417c5630efb8a938887fc2640dcbba1148889";
+      url = "github:epireyn/niri-flake?rev=6160aa5ac9dfeae20e450e781090e8e62864530f";
       inputs.nixpkgs.follows = "nixpkgs";
     };
     noctalia = {
