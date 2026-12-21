@@ -157,6 +157,7 @@
       config.flake.modules.nixos.optnix
       config.flake.modules.nixos.remote-builder
       config.flake.modules.nixos.thunar
+      config.flake.modules.nixos.telegraf-host
       inputs.home-manager.nixosModules.home-manager
       (
         { pkgs, ... }:
@@ -172,6 +173,17 @@
           crann.k3s.tokenFile = "/run/secrets/k3s-token";
           crann.k3s.embeddedRegistry.enable = true;
           crann.k3s-nvidia.enable = true;
+
+          # Native host Telegraf, with ZFS on and a host-added input merged in.
+          crann.telegraf-host = {
+            enable = true;
+            environmentFile = "/run/secrets/telegraf-pg.env";
+            zfs.enable = true;
+            hubble.enable = true;
+          };
+          services.telegraf.extraConfig.inputs.prometheus = [
+            { urls = [ "http://127.0.0.1:9090/metrics" ]; }
+          ];
 
           # The nixos noctalia module contributes only the cachix substituter.
           crann.noctalia.cache.enable = true;
