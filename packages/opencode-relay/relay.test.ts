@@ -498,3 +498,18 @@ describe("retention", () => {
     expect(Object.keys(st.load().groups)).toEqual(["grafana/h"]);
   });
 });
+
+describe("session paging", () => {
+  test("listSessions follows cursor.next", async () => {
+    const urls: string[] = [];
+    const f = (async (url: string) => {
+      urls.push(url);
+      if (!url.includes("cursor=")) return Response.json({ data: [{ id: "ses_a", time: { updated: 1 } }], cursor: { previous: "p", next: "n1" } });
+      return Response.json({ data: [{ id: "ses_b", time: { updated: 2 } }], cursor: { previous: "p2" } });
+    }) as unknown as typeof fetch;
+    const got = await opencodeClient("http://oc", null, f).listSessions!();
+    expect(got.map((x) => x.id)).toEqual(["ses_a", "ses_b"]);
+    expect(urls[1]).toContain("cursor=n1");
+    expect(urls[0]).toContain("archived=false");
+  });
+});

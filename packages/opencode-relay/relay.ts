@@ -307,7 +307,8 @@ export function opencodeClient(url: string, auth: string | null, fetchImpl: type
         const r = await call("GET", `/api/session?archived=false&limit=200${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`);
         const items = Array.isArray(r?.data) ? r.data : (r?.data?.items ?? []);
         for (const x of items) out.push({ id: x.id, metadata: x.metadata ?? {}, updated: x.time?.updated ?? 0 });
-        cursor = r?.cursor ?? undefined;
+        // The API's cursor is { previous, next }; next is absent on the last page.
+        cursor = typeof r?.cursor === "string" ? r.cursor : (r?.cursor?.next ?? undefined);
         if (!cursor || !items.length) break;
       }
       return out;
