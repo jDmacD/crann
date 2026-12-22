@@ -13,9 +13,9 @@
 # (push through Home Assistant, with quiet hours and a rate limit).
 #
 # A watch session's permissions start from "deny everything", then allow
-# Code Mode (`execute`), skills and the MCP tools in watch.allowTools
-# (`<server>_<tool>` names); a denied tool is removed from the session's tool
-# catalog. The bridge keeps its agent's permissions plus bridge.permissions,
+# skills and the MCP tools in watch.allowTools (`<server>_<tool>` names); a
+# denied tool is removed from the session's tool catalog. Code Mode stays
+# denied (watch.codeMode): its runtime's fetch isn't covered by permissions. The bridge keeps its agent's permissions plus bridge.permissions,
 # which by default make shell, edits and Home Assistant tools wait for an
 # approval in an OpenCode client.
 { withSystem, ... }:
@@ -106,11 +106,16 @@
           resource = "*";
           effect = "deny";
         }
-        {
-          action = "execute";
-          resource = "*";
-          effect = "allow";
-        }
+      ]
+      # Code Mode's runtime has its own fetch, which no permission rule
+      # covers, so it stays denied unless asked for: the allowed MCP tools are
+      # then listed as direct tools, each checked against its rule.
+      ++ lib.optional cfg.watch.codeMode {
+        action = "execute";
+        resource = "*";
+        effect = "allow";
+      }
+      ++ [
         {
           action = "skill";
           resource = "*";
@@ -355,6 +360,18 @@
             '';
           }
           // {
+            codeMode = lib.mkOption {
+              type = lib.types.bool;
+              default = false;
+              description = ''
+                Allow Code Mode (`execute`) in watch sessions. Off by default:
+                its JavaScript runtime provides `fetch`, which permission rules
+                don't cover, so a session could make arbitrary HTTP requests
+                from this host. Without it, allowed MCP tools are listed as
+                direct tools (more context per request, each still checked).
+              '';
+            };
+
             allowTools = lib.mkOption {
               type = lib.types.listOf lib.types.str;
               default = [ ];
