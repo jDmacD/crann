@@ -91,6 +91,18 @@
               publicUrl = "https://opencode.example.invalid";
               after = [ "sops-nix.service" ];
             };
+            agents.reviewer = {
+              description = "Reviews changes for correctness";
+              model = "mistral/mistral-large-4";
+              permissions = [
+                {
+                  action = "edit";
+                  effect = "deny";
+                }
+              ];
+              steps = 10;
+              prompt = "Review the current changes. List findings by severity.";
+            };
             relay = {
               enable = true;
               tokenFile = "/run/secrets/opencode_relay_token";
