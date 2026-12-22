@@ -191,9 +191,22 @@
 
         opencodeUrl = lib.mkOption {
           type = lib.types.str;
-          default = "http://127.0.0.1:${toString server.port}";
-          defaultText = lib.literalExpression ''"http://127.0.0.1:''${toString crann.agents.opencode.server.port}"'';
-          description = "OpenCode server URL.";
+          # The server listens only on its hostname, so loopback is right
+          # only when it binds every address (or loopback itself).
+          default =
+            let
+              h = server.hostname;
+              host =
+                if h == "0.0.0.0" || h == "::" then
+                  "127.0.0.1"
+                else if lib.hasInfix ":" h then
+                  "[${h}]"
+                else
+                  h;
+            in
+            "http://${host}:${toString server.port}";
+          defaultText = lib.literalExpression ''"http://<crann.agents.opencode.server.hostname, or 127.0.0.1 for 0.0.0.0>:<port>"'';
+          description = "OpenCode server URL. Defaults to the address crann.agents.opencode.server listens on.";
         };
 
         passwordFile = lib.mkOption {
