@@ -92,7 +92,7 @@
           )
         );
         path = map (p: "${p}/bin") agents.hookPackages;
-        mcpServers = lib.optionalAttrs cfg.mcpServers.enable mcpServers;
+        mcpServers = lib.optionalAttrs cfg.mcpServers.enable mcpServers // cfg.extraMcpServers;
       };
 
       bridge =
@@ -255,6 +255,27 @@
           type = lib.types.nullOr lib.types.lines;
           default = null;
           description = "Text only OpenCode gets, after the shared crann.agents.context sections.";
+        };
+
+        extraMcpServers = lib.mkOption {
+          type = lib.types.attrsOf (lib.types.attrsOf lib.types.anything);
+          default = { };
+          example = lib.literalExpression ''
+            {
+              bridge = {
+                type = "remote";
+                url = "http://127.0.0.1:8789/mcp";
+                headers.Authorization = "Bearer {file:/run/user/1000/secrets/token}";
+                oauth = false;
+              };
+            }
+          '';
+          description = ''
+            MCP servers for OpenCode only, in OpenCode's format, registered by
+            the same plugin as programs.mcp.servers (so `{file:}` values are
+            read at load time). For servers Claude Code shouldn't get, e.g.
+            opencode-relay's bridge.
+          '';
         };
       };
 

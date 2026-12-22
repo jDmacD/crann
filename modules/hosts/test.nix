@@ -100,6 +100,17 @@
                 "grafana_list_*"
                 "home-assistant_search__search"
               ];
+              notify = {
+                enable = true;
+                url = "https://homeassistant.example.invalid";
+                tokenFile = "/run/secrets/home_assistant_token";
+                service = "mobile_app_test";
+                timeZone = "Europe/Dublin";
+                quietHours = {
+                  start = "00:00";
+                  end = "08:00";
+                };
+              };
             };
           };
 

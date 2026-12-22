@@ -11,6 +11,8 @@
 // - POST /escalate      {summary, evidence?, severity?, session?} from a watch
 //                       session (later: the bridge MCP). Queued into the
 //                       bridge session, created on demand.
+// - POST /mcp           The bridge MCP server (streamable HTTP, stateless,
+//                       JSON responses): `escalate` and `notify_admiral`.
 // - GET  /healthz       Liveness, no auth.
 //
 // Every POST needs the bearer token. Event text is untrusted: it is cleaned
@@ -56,6 +58,19 @@ export interface Config {
   stateFile: string;
   watch: SessionTemplate;
   bridge: SessionTemplate;
+  notify?: NotifyConfig | null;
+}
+
+// Push notifications through Home Assistant's REST API.
+export interface NotifyConfig {
+  url: string; // Home Assistant base URL
+  tokenFile?: string | null;
+  service: string; // notify service, e.g. mobile_app_fairphone_6
+  timeZone: string;
+  quietStart: string; // "HH:MM", local time; quiet hours may wrap midnight
+  quietEnd: string;
+  maxPerHour: number;
+  openUrl?: string | null; // "Open" button target, e.g. the OpenCode web UI
 }
 
 export function loadConfig(path: string): Config {
@@ -193,9 +208,17 @@ export function formatEscalation(e: EscalationPayload): string {
 
 // ---------- state ----------
 
+export interface HeldNotification {
+  title: string;
+  message: string;
+  severity: string;
+  at: string;
+}
+
 export interface State {
   bridge?: string;
   groups: Record<string, { session: string; updated: string }>;
+  held?: HeldNotification[];
 }
 
 export class StateStore {
@@ -204,9 +227,9 @@ export class StateStore {
   load(): State {
     try {
       const s = JSON.parse(readFileSync(this.path, "utf8")) as State;
-      return { bridge: s.bridge, groups: s.groups ?? {} };
+      return { bridge: s.bridge, groups: s.groups ?? {}, held: s.held ?? [] };
     } catch {
-      return { groups: {} };
+      return { groups: {}, held: [] };
     }
   }
 
@@ -283,6 +306,68 @@ export function opencodeClient(url: string, auth: string | null, fetchImpl: type
   };
 }
 
+// ---------- notifications ----------
+
+export interface Notification {
+  title: string;
+  message: string;
+  severity: string;
+}
+
+export interface Notifier {
+  send(n: Notification): Promise<void>;
+}
+
+export function haNotifier(cfg: NotifyConfig, token: string | null, fetchImpl: typeof fetch = fetch): Notifier {
+  const base = cfg.url.replace(/\/+$/, "");
+  return {
+    async send(n) {
+      const data: Record<string, unknown> = {
+        tag: `starship-${Date.now()}`,
+        group: "starship",
+      };
+      if (n.severity === "critical") {
+        data.priority = "high";
+        data.ttl = 0;
+      }
+      if (cfg.openUrl) data.actions = [{ action: "URI", title: "Open OpenCode", uri: cfg.openUrl }];
+      const res = await fetchImpl(`${base}/api/services/notify/${encodeURIComponent(cfg.service)}`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...(token ? { authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({ title: n.title, message: n.message, data }),
+      });
+      if (!res.ok) throw new Error(`Home Assistant notify: ${res.status} ${(await res.text()).slice(0, 200)}`);
+    },
+  };
+}
+
+const minutes = (hhmm: string) => {
+  const [h, m] = hhmm.split(":").map(Number);
+  return h * 60 + m;
+};
+
+export function localMinutes(d: Date, timeZone: string): number {
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone,
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(d);
+  const get = (t: string) => Number(parts.find((p) => p.type === t)?.value ?? 0);
+  return get("hour") * 60 + get("minute");
+}
+
+export function isQuiet(d: Date, cfg: Pick<NotifyConfig, "timeZone" | "quietStart" | "quietEnd">): boolean {
+  const m = localMinutes(d, cfg.timeZone);
+  const start = minutes(cfg.quietStart);
+  const end = minutes(cfg.quietEnd);
+  if (start === end) return false;
+  return start < end ? m >= start && m < end : m >= start || m < end;
+}
+
 // ---------- relay ----------
 
 export interface RelayDeps {
@@ -290,6 +375,7 @@ export interface RelayDeps {
   opencode: Opencode;
   state: StateStore;
   token: Buffer | null;
+  notifier?: Notifier | null;
   log?: (msg: string) => void;
   now?: () => Date;
 }
@@ -379,6 +465,172 @@ export function createRelay(deps: RelayDeps) {
     });
   }
 
+  // ----- notifications to the Admiral -----
+
+  const sent: number[] = [];
+  const recent = () => {
+    const hour = now().getTime() - 3600_000;
+    while (sent.length && sent[0] < hour) sent.shift();
+    return sent.length;
+  };
+
+  async function notifyAdmiral(n: Notification): Promise<string> {
+    const cfg = config.notify;
+    if (!cfg || !deps.notifier) throw new Error("notifications are not configured");
+    const critical = n.severity === "critical";
+    const hold = (why: string) =>
+      serial(async () => {
+        const s = state.load();
+        s.held = [...(s.held ?? []), { ...n, at: now().toISOString() }].slice(-50);
+        state.save(s);
+        log(`held notification (${why}): ${n.title}`);
+        return `held (${why}); it will be sent in a digest`;
+      });
+    if (!critical && isQuiet(now(), cfg)) return hold(`quiet hours until ${cfg.quietEnd} ${cfg.timeZone}`);
+    if (!critical && recent() >= cfg.maxPerHour) return hold(`more than ${cfg.maxPerHour} an hour`);
+    await deps.notifier.send(n);
+    sent.push(now().getTime());
+    log(`sent notification: ${n.title}`);
+    return "sent";
+  }
+
+  // Sends held notifications as one digest once quiet hours end.
+  async function flushHeld(): Promise<boolean> {
+    const cfg = config.notify;
+    if (!cfg || !deps.notifier || isQuiet(now(), cfg) || recent() >= cfg.maxPerHour) return false;
+    return serial(async () => {
+      const s = state.load();
+      const held = s.held ?? [];
+      if (!held.length) return false;
+      const lines = held.map((h) => `• ${h.title}: ${clean(h.message, 160)}`);
+      await deps.notifier!.send({
+        title: `Bridge: ${held.length} held notification${held.length === 1 ? "" : "s"}`,
+        message: lines.join("\n").slice(0, 3000),
+        severity: held.some((h) => h.severity === "warning") ? "warning" : "info",
+      });
+      sent.push(now().getTime());
+      s.held = [];
+      state.save(s);
+      log(`sent digest of ${held.length} held notifications`);
+      return true;
+    });
+  }
+
+  // ----- bridge MCP server (streamable HTTP, stateless, JSON responses) -----
+
+  const severities = ["info", "warning", "critical"];
+  const tools = [
+    {
+      name: "escalate",
+      description:
+        "Escalate a problem to the bridge (the Captain's session) when it needs a fix, affects several systems, has no runbook, or the evidence contradicts the runbook (tier 2). Include the evidence you gathered; the Captain reads it as untrusted evidence.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          summary: { type: "string", description: "One line: what is wrong and where." },
+          evidence: { type: "string", description: "Queries, objects, timestamps (UTC) and findings." },
+          severity: { type: "string", enum: severities, default: "warning" },
+          alert: { type: "string", description: "The alert or event this is about, e.g. its alertname." },
+        },
+        required: ["summary"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "notify_admiral",
+      description:
+        "Push a notification to the Admiral's phone. Use for findings that need a decision, with one to three remediation options. Quiet hours and a rate limit apply: outside them the notification is held and sent as a digest, except severity critical.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          title: { type: "string", description: "Short title, shown in bold." },
+          message: { type: "string", description: "What happened and what you recommend." },
+          severity: { type: "string", enum: severities, default: "info" },
+          options: {
+            type: "array",
+            items: { type: "string" },
+            maxItems: 3,
+            description: "Remediation options, each one line (change, risk, rollback).",
+          },
+        },
+        required: ["title", "message"],
+        additionalProperties: false,
+      },
+    },
+  ];
+
+  const severity = (v: unknown, dflt: string) => (severities.includes(String(v)) ? String(v) : dflt);
+
+  async function callTool(name: string, args: Record<string, unknown>): Promise<string> {
+    if (name === "escalate") {
+      if (!args.summary) throw new Error("summary is required");
+      const summary = args.alert ? `[${clean(args.alert, 80)}] ${args.summary}` : String(args.summary);
+      const sev = severity(args.severity, "warning");
+      const id = await deliverToBridge(
+        formatEscalation({ summary, evidence: args.evidence as string | undefined, severity: sev }),
+        "escalation",
+        { source: "escalation", severity: sev },
+      );
+      return `Escalated to the bridge session (${id}).`;
+    }
+    if (name === "notify_admiral") {
+      if (!args.title || !args.message) throw new Error("title and message are required");
+      const options = Array.isArray(args.options) ? args.options.slice(0, 3).map((o) => clean(o, 200)) : [];
+      const message =
+        cleanBlock(args.message, 1500) + (options.length ? `\n\nOptions:\n${options.map((o, i) => `${i + 1}. ${o}`).join("\n")}` : "");
+      return `Notification ${await notifyAdmiral({ title: clean(args.title, 120), message, severity: severity(args.severity, "info") })}.`;
+    }
+    throw new Error(`unknown tool ${name}`);
+  }
+
+  async function rpc(msg: any): Promise<object | null> {
+    const id = msg?.id;
+    const isRequest = id !== undefined && id !== null;
+    const reply = (result: object) => ({ jsonrpc: "2.0", id, result });
+    const fail = (code: number, message: string) => ({ jsonrpc: "2.0", id: id ?? null, error: { code, message } });
+    if (!msg || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") return fail(-32600, "invalid request");
+    if (!isRequest) return null; // notifications, e.g. notifications/initialized
+    switch (msg.method) {
+      case "initialize":
+        return reply({
+          // Stateless and tools-only, so accept the client's revision.
+          protocolVersion: String(msg.params?.protocolVersion ?? "2025-06-18"),
+          capabilities: { tools: {} },
+          serverInfo: { name: "bridge", version: "0.2.0" },
+          instructions:
+            "The starship bridge. Watch officers escalate tier-2 problems with `escalate`; the Captain pushes decisions to the Admiral with `notify_admiral`.",
+        });
+      case "ping":
+        return reply({});
+      case "tools/list":
+        return reply({ tools });
+      case "tools/call": {
+        const name = String(msg.params?.name ?? "");
+        try {
+          const text = await callTool(name, (msg.params?.arguments ?? {}) as Record<string, unknown>);
+          return reply({ content: [{ type: "text", text }] });
+        } catch (err) {
+          log(`tool ${name} failed: ${(err as Error).message}`);
+          return reply({ content: [{ type: "text", text: `error: ${(err as Error).message}` }], isError: true });
+        }
+      }
+      default:
+        return fail(-32601, `method not found: ${msg.method}`);
+    }
+  }
+
+  async function handleMcp(req: Request): Promise<Response> {
+    let body: any;
+    try {
+      body = await req.json();
+    } catch {
+      return Response.json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } }, { status: 400 });
+    }
+    const results = (await Promise.all((Array.isArray(body) ? body : [body]).map(rpc))).filter((r) => r !== null);
+    if (!results.length) return new Response(null, { status: 202 });
+    return Response.json(Array.isArray(body) ? results : results[0]);
+  }
+
   async function json<T>(req: Request): Promise<T | Response> {
     try {
       return (await req.json()) as T;
@@ -387,11 +639,12 @@ export function createRelay(deps: RelayDeps) {
     }
   }
 
-  return async function handle(req: Request): Promise<Response> {
+  async function handle(req: Request): Promise<Response> {
     const url = new URL(req.url);
     if (req.method === "GET" && url.pathname === "/healthz") return new Response("ok");
     if (req.method !== "POST") return new Response("method not allowed", { status: 405 });
     if (!authorised(req, deps.token)) return new Response("forbidden", { status: 403 });
+    if (url.pathname === "/mcp") return handleMcp(req);
 
     try {
       if (url.pathname === "/grafana") {
@@ -446,5 +699,7 @@ export function createRelay(deps: RelayDeps) {
       // 502 makes Grafana retry and record the failure.
       return new Response("delivery to OpenCode failed", { status: 502 });
     }
-  };
+  }
+
+  return Object.assign(handle, { flushHeld, notifyAdmiral });
 }

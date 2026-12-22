@@ -10,6 +10,8 @@ import {
   createRelay,
   formatEvent,
   formatGrafana,
+  haNotifier,
+  isQuiet,
   opencodeClient,
 } from "./relay.ts";
 
@@ -78,7 +80,7 @@ const firing = (groupKey: string, status = "firing") => ({
 });
 
 let fake: FakeOpencode;
-let handle: (r: Request) => Promise<Response>;
+let handle: ReturnType<typeof createRelay>;
 let state: StateStore;
 
 beforeEach(() => {
@@ -236,5 +238,140 @@ describe("opencode client", () => {
     });
     expect(calls[3].url).toBe("http://oc/api/session/ses_new/synthetic");
     expect(calls[3].body.delivery).toBe("queue");
+  });
+});
+
+describe("notifications", () => {
+  const notifyCfg = {
+    url: "http://ha",
+    service: "mobile_app_test",
+    timeZone: "Europe/Dublin",
+    quietStart: "00:00",
+    quietEnd: "08:00",
+    maxPerHour: 2,
+    openUrl: "https://opencode.example",
+  };
+
+  function setup(at: string) {
+    const dir = mkdtempSync(join(tmpdir(), "relay-notify-"));
+    const sentN: any[] = [];
+    let clock = new Date(at);
+    const st = new StateStore(join(dir, "state.json"));
+    const r = createRelay({
+      config: { ...config(join(dir, "state.json")), notify: notifyCfg },
+      opencode: new FakeOpencode(),
+      state: st,
+      token: Buffer.from(TOKEN),
+      notifier: { send: async (n) => void sentN.push(n) },
+      log: () => {},
+      now: () => clock,
+    });
+    return { r, sentN, st, setClock: (iso: string) => (clock = new Date(iso)) };
+  }
+
+  test("quiet hours use local time (Dublin is UTC+1 in summer)", () => {
+    const cfg = { timeZone: "Europe/Dublin", quietStart: "00:00", quietEnd: "08:00" };
+    expect(isQuiet(new Date("2026-12-22T07:59:00Z"), cfg)).toBe(true); // GMT
+    expect(isQuiet(new Date("2026-12-22T08:00:00Z"), cfg)).toBe(false);
+    expect(isQuiet(new Date("2026-07-01T06:59:00Z"), cfg)).toBe(true); // 07:59 IST
+    expect(isQuiet(new Date("2026-07-01T07:00:00Z"), cfg)).toBe(false); // 08:00 IST
+    expect(isQuiet(new Date("2026-07-01T22:59:00Z"), cfg)).toBe(false); // 23:59 IST
+    expect(isQuiet(new Date("2026-07-01T23:00:00Z"), cfg)).toBe(true); // 00:00 IST
+    expect(isQuiet(new Date("2026-12-22T23:30:00Z"), { ...cfg, quietStart: "23:00", quietEnd: "07:00" })).toBe(true);
+    expect(isQuiet(new Date("2026-12-22T12:00:00Z"), { ...cfg, quietStart: "23:00", quietEnd: "07:00" })).toBe(false);
+  });
+
+  test("sends by day, holds at night, digest after quiet hours; critical always goes", async () => {
+    const { r, sentN, st, setClock } = setup("2026-12-22T03:00:00Z");
+    expect(await r.notifyAdmiral({ title: "night", message: "m", severity: "warning" })).toContain("held");
+    expect(await r.notifyAdmiral({ title: "fire", message: "m", severity: "critical" })).toBe("sent");
+    expect(sentN.map((n) => n.title)).toEqual(["fire"]);
+    expect(await r.flushHeld()).toBe(false); // still quiet
+    setClock("2026-12-22T08:01:00Z");
+    expect(await r.flushHeld()).toBe(true);
+    expect(sentN[1].title).toBe("Bridge: 1 held notification");
+    expect(sentN[1].message).toContain("night");
+    expect(st.load().held).toEqual([]);
+    expect(await r.flushHeld()).toBe(false);
+  });
+
+  test("rate limit holds the excess", async () => {
+    const { r, sentN } = setup("2026-12-22T12:00:00Z");
+    expect(await r.notifyAdmiral({ title: "1", message: "m", severity: "info" })).toBe("sent");
+    expect(await r.notifyAdmiral({ title: "2", message: "m", severity: "info" })).toBe("sent");
+    expect(await r.notifyAdmiral({ title: "3", message: "m", severity: "info" })).toContain("held");
+    expect(sentN).toHaveLength(2);
+  });
+
+  test("HA notifier posts to the notify service with an open button", async () => {
+    const calls: any[] = [];
+    const f = (async (url: string, init: RequestInit) => {
+      calls.push({ url, init });
+      return new Response("[]");
+    }) as unknown as typeof fetch;
+    await haNotifier(notifyCfg, "tok", f).send({ title: "T", message: "M", severity: "critical" });
+    expect(calls[0].url).toBe("http://ha/api/services/notify/mobile_app_test");
+    expect((calls[0].init.headers as any).authorization).toBe("Bearer tok");
+    const body = JSON.parse(calls[0].init.body);
+    expect(body.title).toBe("T");
+    expect(body.data.priority).toBe("high");
+    expect(body.data.actions[0]).toEqual({ action: "URI", title: "Open OpenCode", uri: "https://opencode.example" });
+  });
+});
+
+describe("bridge MCP", () => {
+  const rpc = (body: unknown) => handle(post("/mcp", body));
+
+  test("needs the token", async () => {
+    expect((await handle(post("/mcp", { jsonrpc: "2.0", id: 1, method: "ping" }, null))).status).toBe(403);
+  });
+
+  test("initialize, notifications and tools/list", async () => {
+    const init = (await (
+      await rpc({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {} } })
+    ).json()) as any;
+    expect(init.result.protocolVersion).toBe("2025-06-18");
+    expect(init.result.capabilities.tools).toEqual({});
+    expect((await rpc({ jsonrpc: "2.0", method: "notifications/initialized" })).status).toBe(202);
+    const list = (await (await rpc({ jsonrpc: "2.0", id: 2, method: "tools/list" })).json()) as any;
+    expect(list.result.tools.map((t: any) => t.name)).toEqual(["escalate", "notify_admiral"]);
+    const unknown = (await (await rpc({ jsonrpc: "2.0", id: 3, method: "resources/list" })).json()) as any;
+    expect(unknown.error.code).toBe(-32601);
+  });
+
+  test("escalate reaches the bridge session", async () => {
+    const res = (await (
+      await rpc({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: { name: "escalate", arguments: { summary: "CNPG primary down", evidence: "pod central-3 CrashLoop", alert: "PostgresDown", severity: "critical" } },
+      })
+    ).json()) as any;
+    expect(res.result.isError).toBeUndefined();
+    const bridge = state.load().bridge!;
+    expect(res.result.content[0].text).toContain(bridge);
+    const msg = fake.sessions.get(bridge)!.messages[0];
+    expect(msg).toContain('<event source="escalation" severity="critical"');
+    expect(msg).toContain("[PostgresDown] CNPG primary down");
+  });
+
+  test("tool errors come back as isError results", async () => {
+    const res = (await (
+      await rpc({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "notify_admiral", arguments: { title: "t", message: "m" } } })
+    ).json()) as any;
+    expect(res.result.isError).toBe(true);
+    expect(res.result.content[0].text).toContain("not configured");
+  });
+
+  test("batch requests", async () => {
+    const res = (await (
+      await rpc([
+        { jsonrpc: "2.0", id: 1, method: "ping" },
+        { jsonrpc: "2.0", method: "notifications/initialized" },
+      ])
+    ).json()) as any[];
+    expect(res).toHaveLength(1);
+    expect(res[0].id).toBe(1);
   });
 });
