@@ -471,3 +471,30 @@ describe("incident tools", () => {
     expect(res.result.content[0].text).toContain("exited 1");
   });
 });
+
+describe("retention", () => {
+  test("archives idle watch and patrol sessions past retention, keeps the bridge and fresh ones", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "relay-ret-"));
+    const H = 3600_000, t0 = Date.parse("2026-12-23T12:00:00Z");
+    const sessions = [
+      { id: "ses_oldwatch", metadata: { starship: "watch", group: "grafana/g" }, updated: t0 - 80 * H },
+      { id: "ses_newwatch", metadata: { starship: "watch", group: "grafana/h" }, updated: t0 - 10 * H },
+      { id: "ses_oldpatrol", metadata: { starship: "watch", group: "patrol/cluster-1" }, updated: t0 - 30 * H },
+      { id: "ses_bridge", metadata: { starship: "bridge" }, updated: t0 - 500 * H },
+      { id: "ses_mine", metadata: {}, updated: t0 - 500 * H },
+    ];
+    const deleted: string[] = [];
+    const fakeOc: any = new FakeOpencode();
+    fakeOc.listSessions = async () => sessions.filter((x) => !deleted.includes(x.id));
+    fakeOc.archiveSession = async (id: string) => void deleted.push(id);
+    const st = new StateStore(join(dir, "state.json"));
+    st.save({ groups: { "grafana/g": { session: "ses_oldwatch", updated: "" }, "grafana/h": { session: "ses_newwatch", updated: "" } }, held: [] });
+    const r = createRelay({
+      config: { ...config(join(dir, "state.json")), retention: { watchHours: 72, patrolHours: 24 } },
+      opencode: fakeOc, state: st, token: null, log: () => {}, now: () => new Date(t0),
+    });
+    expect(await r.cull()).toBe(2);
+    expect(deleted.sort()).toEqual(["ses_oldpatrol", "ses_oldwatch"]);
+    expect(Object.keys(st.load().groups)).toEqual(["grafana/h"]);
+  });
+});

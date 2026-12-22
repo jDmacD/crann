@@ -47,6 +47,13 @@ if (notifier) {
   }, 60_000);
 }
 
+// Idle watch and patrol sessions are archived hourly (relay.retention).
+if (config.retention) {
+  const tick = () => relay.cull().catch((err) => console.error(`opencode-relay: cull failed: ${(err as Error).message}`));
+  setTimeout(tick, 60_000);
+  setInterval(tick, 3600_000);
+}
+
 console.error(
   `opencode-relay: listening on ${config.listen.host}:${config.listen.port}` +
     `${token ? " (bearer token required)" : ""}, forwarding to ${config.opencode.url}` +
