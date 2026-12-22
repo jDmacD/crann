@@ -64,6 +64,8 @@ export interface Config {
   bridge: SessionTemplate;
   notify?: NotifyConfig | null;
   incidents?: IncidentsConfig | null;
+  // Hours after its last activity before a relay-created session is archived.
+  retention?: { watchHours: number; patrolHours: number } | null;
 }
 
 // An incident-log command (argv, no shell). The relay appends:
@@ -267,7 +269,15 @@ export class OpencodeError extends Error {
   }
 }
 
+export interface SessionInfo {
+  id: string;
+  metadata?: Record<string, string>;
+  updated: number;
+}
+
 export interface Opencode {
+  listSessions?(): Promise<SessionInfo[]>;
+  archiveSession?(id: string): Promise<void>;
   sessionExists(id: string): Promise<boolean>;
   createSession(t: SessionTemplate, title: string, metadata: Record<string, string>): Promise<string>;
   synthetic(id: string, text: string, description: string, metadata: Record<string, string>): Promise<void>;
@@ -290,6 +300,23 @@ export function opencodeClient(url: string, auth: string | null, fetchImpl: type
   }
 
   return {
+    async listSessions() {
+      const out: SessionInfo[] = [];
+      let cursor: string | undefined;
+      for (let page = 0; page < 50; page++) {
+        const r = await call("GET", `/api/session?archived=false&limit=200${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`);
+        const items = Array.isArray(r?.data) ? r.data : (r?.data?.items ?? []);
+        for (const x of items) out.push({ id: x.id, metadata: x.metadata ?? {}, updated: x.time?.updated ?? 0 });
+        cursor = r?.cursor ?? undefined;
+        if (!cursor || !items.length) break;
+      }
+      return out;
+    },
+    // Archived sessions leave the default lists (and clients) but stay on
+    // disk; PATCH archived=false restores one.
+    async archiveSession(id) {
+      await call("PATCH", `/api/session/${encodeURIComponent(id)}`, { archived: true });
+    },
     async sessionExists(id) {
       try {
         await call("GET", `/api/session/${encodeURIComponent(id)}`);
@@ -762,6 +789,34 @@ export function createRelay(deps: RelayDeps) {
     }
   }
 
+  // Archives watch and patrol sessions idle past their retention (never the
+  // bridge), and forgets their groups. Archived sessions stay restorable
+  // for debugging.
+  async function cull(): Promise<number> {
+    const r = config.retention;
+    if (!r || !opencode.listSessions || !opencode.archiveSession) return 0;
+    return serial(async () => {
+      const t = now().getTime();
+      let n = 0;
+      for (const x of await opencode.listSessions!()) {
+        if (x.metadata?.starship !== "watch") continue;
+        const patrol = (x.metadata.group ?? "").startsWith("patrol/");
+        const hours = patrol ? r.patrolHours : r.watchHours;
+        if (t - x.updated < hours * 3600_000) continue;
+        await opencode.archiveSession!(x.id);
+        n++;
+      }
+      if (n) {
+        const s = state.load();
+        const live = new Set((await opencode.listSessions!()).map((x) => x.id));
+        for (const [k, v] of Object.entries(s.groups)) if (!live.has(v.session)) delete s.groups[k];
+        state.save(s);
+        log(`archived ${n} idle session(s)`);
+      }
+      return n;
+    });
+  }
+
   async function handle(req: Request): Promise<Response> {
     const url = new URL(req.url);
     if (req.method === "GET" && url.pathname === "/healthz") return new Response("ok");
@@ -824,5 +879,5 @@ export function createRelay(deps: RelayDeps) {
     }
   }
 
-  return Object.assign(handle, { flushHeld, notifyAdmiral });
+  return Object.assign(handle, { flushHeld, notifyAdmiral, cull });
 }

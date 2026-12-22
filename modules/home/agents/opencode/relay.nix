@@ -189,6 +189,8 @@
               }
             else
               null;
+          retention =
+            if cfg.retention.enable then { inherit (cfg.retention) watchHours patrolHours; } else null;
           incidents =
             if cfg.incidents.command != null then
               {
@@ -329,6 +331,24 @@
             crann.agents.opencode.extraMcpServers, with tokenFile as its bearer
             token) and allow watch sessions its `escalate` tool.
           '';
+        };
+
+        retention = {
+          enable = lib.mkOption {
+            type = lib.types.bool;
+            default = true;
+            description = "Archive the relay's idle watch and patrol sessions hourly (never the bridge or other sessions). Archived sessions leave client lists but stay restorable.";
+          };
+          watchHours = lib.mkOption {
+            type = lib.types.ints.positive;
+            default = 72;
+            description = "Hours after its last activity before an alert or event watch session is archived.";
+          };
+          patrolHours = lib.mkOption {
+            type = lib.types.ints.positive;
+            default = 24;
+            description = "Hours after its last activity before a patrol session is archived.";
+          };
         };
 
         patrols = lib.mkOption {
