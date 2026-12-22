@@ -17,9 +17,9 @@
 # skills and the MCP tools in watch.allowTools (`<server>_<tool>` names); a
 # denied tool is removed from the session's tool catalog. Code Mode stays
 # denied (watch.codeMode): its runtime's fetch isn't covered by permissions.
-# The bridge keeps its agent's permissions plus bridge.permissions,
-# which by default make shell, edits and Home Assistant tools wait for an
-# approval in an OpenCode client.
+# The bridge keeps its agent's permissions; approvals for shell, edits or
+# Home Assistant belong on that agent, since session-level rules
+# (bridge.permissions) are inherited by subagents.
 { withSystem, ... }:
 {
   flake.modules.homeManager.agents =
@@ -468,25 +468,21 @@
           // {
             permissions = lib.mkOption {
               type = lib.types.listOf ruleType;
-              default = [
+              default = [ ];
+              example = [
                 {
                   action = "shell";
                   effect = "ask";
                 }
-                {
-                  action = "edit";
-                  effect = "ask";
-                }
-                {
-                  action = "home-assistant_*";
-                  effect = "ask";
-                }
               ];
               description = ''
-                Rules for the bridge session, appended to its agent's. The
-                default makes shell commands, edits and Home Assistant tools
-                wait for an approval in an OpenCode client, since escalations
-                carry untrusted text. An empty list keeps the agent's rules.
+                Session-level rules for bridge sessions. Empty by default and
+                best left so: a session's rules are inherited by its subagents
+                and applied after their own, so an `ask` here turns a
+                read-only subagent's deny into `ask` (seen on troi
+                2026-12-22: crew offered shell, hung on approvals nobody
+                answered). Put approvals on the bridge's agent
+                (bridge.agent) instead.
               '';
             };
           };
