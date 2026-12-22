@@ -304,7 +304,7 @@ export function opencodeClient(url: string, auth: string | null, fetchImpl: type
       const out: SessionInfo[] = [];
       let cursor: string | undefined;
       for (let page = 0; page < 50; page++) {
-        const r = await call("GET", `/api/session?limit=200${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`);
+        const r = await call("GET", `/api/session?archived=false&limit=200${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`);
         const items = Array.isArray(r?.data) ? r.data : (r?.data?.items ?? []);
         for (const x of items) out.push({ id: x.id, metadata: x.metadata ?? {}, updated: x.time?.updated ?? 0 });
         cursor = r?.cursor ?? undefined;
