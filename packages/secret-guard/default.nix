@@ -1,7 +1,7 @@
 # Claude Code PreToolUse hook that denies Bash commands which could print a
 # secret (sops -d, bws secret get/list, secretspec get, decrypted secret files,
 # /proc/<pid>/environ, kubectl secret output) into the transcript. Wired up by
-# crann.ai-utils.secretGuard; see secret_guard.py for the rules.
+# crann.agents.secretGuard; see secret_guard.py for the rules.
 #
 #   secret-guard --check 'T=$(sops -d f.yaml 2>&1 >/dev/null | head -2); echo "$T"'
 #

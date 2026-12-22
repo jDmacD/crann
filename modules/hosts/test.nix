@@ -30,7 +30,7 @@
       config.flake.modules.homeManager.niri
       config.flake.modules.homeManager.stylix
       config.flake.modules.homeManager.vscode
-      config.flake.modules.homeManager.ai-utils
+      config.flake.modules.homeManager.agents
       config.flake.modules.homeManager.shells
       config.flake.modules.homeManager.terminal
       config.flake.modules.homeManager.git
@@ -49,27 +49,49 @@
           crann.niri.enable = true;
           crann.stylix.enable = true;
           crann.vscode.enable = true;
-          crann.ai-utils.enable = true;
-          crann.ai-utils.claude-obsidian.enable = true;
-          crann.ai-utils.claude-code.browser.enable = true;
-          crann.ai-utils.mcp.grafana = {
+          crann.agents.enable = true;
+          crann.agents.claude-obsidian.enable = true;
+          crann.agents.claude-code.browser.enable = true;
+          crann.agents.context.host = {
+            order = 100;
+            text = "- This is a test host";
+          };
+          crann.agents.skills.example = ''
+            ---
+            name: example
+            description: A test skill that both CLIs should list.
+            ---
+
+            Say hello.
+          '';
+          crann.agents.mcp.grafana = {
             enable = true;
             url = "https://grafana.example.invalid";
             tokenFile = "/run/secrets/grafana_mcp_token";
           };
-          crann.ai-utils.mcp.homeAssistant = {
+          crann.agents.mcp.homeAssistant = {
             enable = true;
             url = "https://homeassistant.example.invalid/api/mcp";
             tokenFile = "/run/secrets/home_assistant_token";
           };
-          crann.ai-utils.mcp.zlib = {
+          crann.agents.mcp.zlib = {
             enable = true;
             proxy = "http://proxy.example.invalid:8888";
           };
-          crann.ai-utils.channels.grafana = {
+          crann.agents.claude-code.channels.grafana = {
             enable = true;
             host = "192.0.2.10";
             tokenFile = "/run/secrets/grafana_channel_token";
+          };
+          crann.agents.opencode = {
+            enable = true;
+            server = {
+              enable = true;
+              hostname = "0.0.0.0";
+              passwordFile = "/run/secrets/opencode_password";
+              publicUrl = "https://opencode.example.invalid";
+              after = [ "sops-nix.service" ];
+            };
           };
 
           crann.shells.enable = true;
@@ -95,7 +117,7 @@
 
           crann.obsidian.enable = true;
 
-          # Needs ai-utils' claude-obsidian (enabled above).
+          # Needs crann.agents' claude-obsidian (enabled above).
           crann.vault-sync = {
             enable = true;
             remote = "ssh://git@example.org/test/vault.git";

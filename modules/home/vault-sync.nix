@@ -1,13 +1,14 @@
 # vault-sync, home-manager class: keeps a claude-obsidian vault in sync across
-# hosts via its git remote, so Claude Code on each host shares one vault. Needs
-# crann.ai-utils with claude-obsidian enabled: it runs claude-obsidian's
-# retrieval scripts from crann.ai-utils.claude-obsidian. Ported from blueprint.
+# hosts via its git remote, so the agents on each host share one vault. Needs
+# crann.agents with claude-obsidian enabled: it runs claude-obsidian's
+# retrieval scripts from crann.agents.claude-obsidian, and its hooks and prompt
+# section go to crann.agents, so every agent CLI gets them. Ported from blueprint.
 #
 # Each sync is fetch + rebase --autostash onto origin + push, run:
 #   - every `interval` by a systemd user timer (keeps long-lived sessions and
 #     the Obsidian app's view fresh, and clones the vault if it's missing)
-#   - on Claude SessionStart
-#   - on Claude Stop, but only when local commits are unpushed (cheap local
+#   - on an agent's SessionStart
+#   - on an agent's Stop, but only when local commits are unpushed (cheap local
 #     check, so it costs nothing on turns that didn't checkpoint the vault)
 # A sync is skipped while .vault-meta/mutation.lock exists (a transaction is
 # mid-apply). A transaction that read its expected hashes before a pull fails
@@ -31,7 +32,7 @@
 #
 # A UserPromptSubmit hook also injects the vault's hot cache and the pages
 # wiki-retrieve ranks highest on each session's first prompt (`recall`).
-# Raw-write blocking lives in crann.ai-utils (claude-obsidian.blockRawVaultWrites).
+# Raw-write blocking lives in crann.agents (claude-obsidian.blockRawVaultWrites).
 { ... }:
 {
   flake.modules.homeManager.vault-sync =
@@ -43,7 +44,7 @@
     }:
     let
       cfg = config.crann.vault-sync;
-      obsidian = config.crann.ai-utils.claude-obsidian;
+      obsidian = config.crann.agents.claude-obsidian;
 
       # claude-obsidian's checkpoint ignores global git config
       # (GIT_CONFIG_GLOBAL=/dev/null), so the commit identity has to live in the
@@ -275,58 +276,46 @@
         '';
       };
 
-      # Hooks ship as a managed plugin rather than programs.claude-code.settings,
-      # so ~/.claude/settings.json stays a mutable file.
-      plugin = pkgs.runCommand "vault-sync-claude-plugin" { } ''
-        mkdir -p $out/.claude-plugin $out/hooks
-        cp ${
-          pkgs.writers.writeJSON "plugin.json" {
-            name = "vault-sync";
-            version = "1.1.0";
-            description = "Syncs the claude-obsidian vault via git and recalls it on a session's first prompt";
-          }
-        } $out/.claude-plugin/plugin.json
-        cp ${
-          pkgs.writers.writeJSON "hooks.json" {
-            hooks = {
-              SessionStart = [
+      hookSet = {
+        description = "Syncs the claude-obsidian vault via git and recalls it on a session's first prompt";
+        version = "1.1.0";
+        events = {
+          SessionStart = [
+            {
+              matcher = "startup|resume|clear";
+              hooks = [
                 {
-                  matcher = "startup|resume|clear";
-                  hooks = [
-                    {
-                      type = "command";
-                      command = lib.getExe vault-sync;
-                      timeout = 90;
-                    }
-                  ];
+                  type = "command";
+                  command = lib.getExe vault-sync;
+                  timeout = 90;
                 }
               ];
-              Stop = [
+            }
+          ];
+          Stop = [
+            {
+              hooks = [
                 {
-                  hooks = [
-                    {
-                      type = "command";
-                      command = "${lib.getExe vault-sync} --if-ahead";
-                      timeout = 90;
-                    }
-                  ];
+                  type = "command";
+                  command = "${lib.getExe vault-sync} --if-ahead";
+                  timeout = 90;
                 }
               ];
-              UserPromptSubmit = lib.optionals cfg.recall.enable [
+            }
+          ];
+          UserPromptSubmit = lib.optionals cfg.recall.enable [
+            {
+              hooks = [
                 {
-                  hooks = [
-                    {
-                      type = "command";
-                      command = lib.getExe vault-recall;
-                      timeout = cfg.recall.rerankTimeout + 15;
-                    }
-                  ];
+                  type = "command";
+                  command = lib.getExe vault-recall;
+                  timeout = cfg.recall.rerankTimeout + 15;
                 }
               ];
-            };
-          }
-        } $out/hooks/hooks.json
-      '';
+            }
+          ];
+        };
+      };
     in
     {
       options.crann.vault-sync = {
@@ -422,18 +411,18 @@
       config = lib.mkIf cfg.enable {
         assertions = [
           {
-            assertion = (config.crann.ai-utils.enable or false) && obsidian.enable;
-            message = "crann.vault-sync needs crann.ai-utils with claude-obsidian enabled (import inputs.crann.modules.homeManager.ai-utils).";
+            assertion = (config.crann.agents.enable or false) && obsidian.enable;
+            message = "crann.vault-sync needs crann.agents with claude-obsidian enabled (import inputs.crann.modules.homeManager.agents).";
           }
         ];
 
         home.packages = [ vault-sync ];
 
-        programs.claude-code.plugins.vault-sync = plugin;
+        crann.agents.hooks.vault-sync = hookSet;
 
-        programs.claude-code.context = lib.mkAfter (
+        crann.agents.context.vault-sync.order = 900;
+        crann.agents.context.vault-sync.text = (
           ''
-            ---
             ## Obsidian vault sync
 
             The claude-obsidian vault lives at `${cfg.path}` on every host that
