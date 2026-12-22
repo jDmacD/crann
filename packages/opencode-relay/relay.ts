@@ -653,7 +653,9 @@ export function createRelay(deps: RelayDeps) {
       if (str("summary")) argv.push("--summary", str("summary")!);
       if (!status && !str("summary") && !args.body) throw new Error("an update needs status, summary or body");
     } else {
-      const slug = str("slug", 80);
+      // The incident script prefixes the date itself; a slug that starts with
+      // one would name the note <date>-<date>-<slug>.
+      const slug = str("slug", 80)?.replace(/^(\d{4}-\d{2}-\d{2}-)+/, "");
       if (!slug || !/^[a-z0-9][a-z0-9-]{0,79}$/.test(slug)) throw new Error("slug must be lowercase-hyphenated");
       for (const k of ["title", "alert", "object", "summary"]) if (!str(k)) throw new Error(`${k} is required for a new incident`);
       if (!status) throw new Error("status is required for a new incident");

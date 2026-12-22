@@ -442,6 +442,14 @@ describe("incident tools", () => {
     expect(require("node:fs").existsSync(file)).toBe(false);
   });
 
+  test("a leading date is stripped from the slug", async () => {
+    const { calls, call } = setup();
+    await call("log_incident", {
+      slug: "2026-12-22-orphaned-pvs", title: "t", status: "open", alert: "a", object: "o", summary: "s", body: "b",
+    });
+    expect(calls[1].argv.slice(2, 4)).toEqual(["--slug", "orphaned-pvs"]);
+  });
+
   test("update and validation", async () => {
     const { calls, call } = setup();
     expect((await call("log_incident", { update: "2026-12-22-cilium-stuck", status: "resolved", summary: "node deleted" })).result.isError).toBeUndefined();
