@@ -1,7 +1,7 @@
 # Claude Code adapter for crann.agents: renders the shared prompt, skills,
 # hooks, plugins and MCP servers into programs.claude-code, plus Claude-only
-# features (shell, browser integration, the Grafana alerts channel).
-{ inputs, withSystem, ... }:
+# features (shell, browser integration).
+{ inputs, ... }:
 {
   flake.modules.homeManager.agents =
     {
@@ -49,9 +49,18 @@
         ]
       );
 
-      channel = cfg.channels.grafana;
     in
     {
+      imports = [
+        (lib.mkRemovedOptionModule [
+          "crann"
+          "agents"
+          "claude-code"
+          "channels"
+          "grafana"
+        ] "Replaced by crann.agents.opencode.relay (opencode-relay), which needs no interactive session.")
+      ];
+
       options.crann.agents.claude-code = {
         enable = lib.mkOption {
           type = lib.types.bool;
@@ -119,56 +128,6 @@
             '';
           };
         };
-
-        channels.grafana = {
-          enable = lib.mkEnableOption ''
-            the Grafana alerts channel: a launcher that starts Claude Code with
-            a channel server receiving Grafana webhook notifications. The
-            server is loaded only in sessions started through the launcher
-            (via --mcp-config), not in every session, so only one process
-            binds the port'';
-
-          package = lib.mkOption {
-            type = lib.types.package;
-            # crann's own package, via withSystem rather than inputs.self.
-            default = withSystem pkgs.stdenv.hostPlatform.system (
-              { config, ... }: config.packages.claude-channel-grafana
-            );
-            defaultText = lib.literalExpression "crann.packages.\${system}.claude-channel-grafana";
-            description = "The channel server package.";
-          };
-
-          launcherName = lib.mkOption {
-            type = lib.types.str;
-            default = "claude-alerts";
-            description = "Name of the launcher command added to home.packages.";
-          };
-
-          host = lib.mkOption {
-            type = lib.types.str;
-            default = "127.0.0.1";
-            example = "192.168.178.103";
-            description = "Address the webhook listener binds to. A non-loopback address requires tokenFile.";
-          };
-
-          port = lib.mkOption {
-            type = lib.types.port;
-            default = 8788;
-            description = "Port the webhook listener binds to.";
-          };
-
-          tokenFile = lib.mkOption {
-            type = lib.types.nullOr lib.types.str;
-            default = null;
-            example = "/run/user/1000/secrets/grafana_channel_token";
-            description = ''
-              Path to a file holding the bearer token Grafana's webhook contact
-              point must send (Authorization header, scheme Bearer). Read at
-              runtime so it never enters the Nix store. Required unless host
-              is a loopback address.
-            '';
-          };
-        };
       };
 
       config = lib.mkIf (agents.enable && cfg.enable) {
@@ -206,37 +165,7 @@
           "x-scheme-handler/claude-cli" = [ "claude-code-url-handler.desktop" ];
         };
 
-        home.packages =
-          lib.optional cfg.browser.enable cfg.browser.package
-          ++ lib.optional channel.enable (
-            let
-              mcpConfig = pkgs.writeText "grafana-alerts-mcp.json" (
-                builtins.toJSON {
-                  mcpServers.grafana-alerts = {
-                    type = "stdio";
-                    command = lib.getExe channel.package;
-                    env = {
-                      CHANNEL_HOST = channel.host;
-                      CHANNEL_PORT = toString channel.port;
-                    }
-                    // lib.optionalAttrs (channel.tokenFile != null) {
-                      CHANNEL_TOKEN_FILE = channel.tokenFile;
-                    };
-                  };
-                }
-              );
-            in
-            # Custom channels aren't on the research-preview allowlist, so they
-            # need the development flag (interactive sessions only; it shows a
-            # confirmation dialog at startup). The wrapped package, so the
-            # session gets the same shell as any other.
-            pkgs.writeShellScriptBin channel.launcherName ''
-              exec ${lib.getExe' package "claude"} \
-                --mcp-config ${mcpConfig} \
-                --dangerously-load-development-channels server:grafana-alerts \
-                "$@"
-            ''
-          );
+        home.packages = lib.optional cfg.browser.enable cfg.browser.package;
       };
     };
 }

@@ -15,7 +15,8 @@
 # A watch session's permissions start from "deny everything", then allow
 # skills and the MCP tools in watch.allowTools (`<server>_<tool>` names); a
 # denied tool is removed from the session's tool catalog. Code Mode stays
-# denied (watch.codeMode): its runtime's fetch isn't covered by permissions. The bridge keeps its agent's permissions plus bridge.permissions,
+# denied (watch.codeMode): its runtime's fetch isn't covered by permissions.
+# The bridge keeps its agent's permissions plus bridge.permissions,
 # which by default make shell, edits and Home Assistant tools wait for an
 # approval in an OpenCode client.
 { withSystem, ... }:
