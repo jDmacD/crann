@@ -12,8 +12,9 @@
 # Inputs: cpu, mem, system, temp, disk, diskio, net and ethtool with the
 # DaemonSet's settings; SMART every 5 min (`smart.enable`); failed or inactive
 # services (`systemd_units`); ZFS pool health and ARC/dataset stats
-# (`zfs.enable`); and the Hubble port-distribution metric from the node's own
-# Cilium agent (`hubble.enable`). A host adds its own inputs, or extends
+# (`zfs.enable`); the Hubble port-distribution metric from the node's own
+# Cilium agent (`hubble.enable`); and NVIDIA GPU samples from the host's
+# nvidia-smi (`nvidia.enable`). A host adds its own inputs, or extends
 # these, through `services.telegraf.extraConfig.inputs.<name>` (merged with
 # this module's). Give `inputs.prometheus` and `processors.starlark` as lists:
 # this module uses them, and lists concatenate where attrsets would merge into
@@ -131,6 +132,16 @@
             `hubble`, keeping only cross-namespace pairs (catalogue: evidence
             for CiliumNetworkPolicy allowlists). The cilium Helm values must
             enable the port-distribution metric.
+          '';
+        };
+
+        nvidia.enable = lib.mkOption {
+          type = lib.types.bool;
+          default = false;
+          description = ''
+            NVIDIA GPU samples every 30 s from the driver's nvidia-smi (table
+            `nvidia_smi`: power draw, P-state, GPU/encoder/decoder use, memory).
+            Needs the NVIDIA driver (`hardware.nvidia`) on the host.
           '';
         };
 
@@ -310,6 +321,15 @@
                     ];
                   }
                 ];
+              })
+              (lib.mkIf cfg.nvidia.enable {
+                nvidia_smi = {
+                  bin_path = "${lib.getBin config.hardware.nvidia.package}/bin/nvidia-smi";
+                  interval = "30s";
+                  timeout = "10s";
+                  # Per-process rows aren't needed; keep the per-GPU table.
+                  namepass = [ "nvidia_smi" ];
+                };
               })
               (lib.mkIf cfg.zfs.enable {
                 exec = {
