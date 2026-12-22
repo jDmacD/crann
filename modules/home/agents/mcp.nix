@@ -14,6 +14,7 @@
       ha = cfg.mcp.homeAssistant;
       z = cfg.mcp.zlib;
       g = cfg.mcp.grafana;
+      k = cfg.mcp.kubernetes;
 
       homeAssistantContext = ''
         ## Home Assistant MCP
@@ -68,6 +69,36 @@
               "--disable-incident"
             ];
             description = "Extra command-line arguments for mcp-grafana (e.g. --disable-<category> to trim the tool list).";
+          };
+        };
+
+        kubernetes = {
+          enable = lib.mkEnableOption "a Kubernetes MCP server (strowk/mcp-k8s-go) as `kubernetes`";
+
+          package = lib.mkPackageOption pkgs "mcp-k8s-go" { };
+
+          kubeconfig = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+            example = "/home/alice/.kube/readonly.yaml";
+            description = ''
+              KUBECONFIG for the server. Point it at a least-privilege
+              credential (e.g. a ServiceAccount bound to `view`); null uses the
+              environment's. Read at runtime, never copied into the Nix store.
+            '';
+          };
+
+          readOnly = lib.mkOption {
+            type = lib.types.bool;
+            default = true;
+            description = "Pass --readonly, which drops every tool that can change the cluster (exec, apply, …).";
+          };
+
+          allowedContexts = lib.mkOption {
+            type = lib.types.listOf lib.types.str;
+            default = [ ];
+            example = [ "homelab" ];
+            description = "Contexts the server may use (--allowed-contexts); empty allows all in the kubeconfig.";
           };
         };
 
@@ -172,7 +203,19 @@
 
       config = lib.mkIf cfg.enable (
         lib.mkMerge [
-          (lib.mkIf (g.enable || ha.enable || z.enable) { programs.mcp.enable = true; })
+          (lib.mkIf (g.enable || ha.enable || z.enable || k.enable) { programs.mcp.enable = true; })
+
+          (lib.mkIf k.enable {
+            programs.mcp.servers.kubernetes = {
+              command = lib.getExe k.package;
+              args =
+                lib.optional k.readOnly "--readonly"
+                ++ lib.optional (
+                  k.allowedContexts != [ ]
+                ) "--allowed-contexts=${lib.concatStringsSep "," k.allowedContexts}";
+              env = lib.optionalAttrs (k.kubeconfig != null) { KUBECONFIG = k.kubeconfig; };
+            };
+          })
 
           (lib.mkIf g.enable {
             programs.mcp.servers.grafana = {
