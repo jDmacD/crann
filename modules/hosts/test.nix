@@ -82,11 +82,6 @@
             enable = true;
             proxy = "http://proxy.example.invalid:8888";
           };
-          crann.agents.claude-code.channels.grafana = {
-            enable = true;
-            host = "192.0.2.10";
-            tokenFile = "/run/secrets/grafana_channel_token";
-          };
           crann.agents.opencode = {
             enable = true;
             server = {
