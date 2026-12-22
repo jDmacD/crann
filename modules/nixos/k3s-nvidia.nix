@@ -1,22 +1,36 @@
-# k3s-nvidia, NixOS-class module. Wires the NVIDIA container runtime into a
-# k3s agent's containerd, for GPU-scheduled workloads. Layers on top of
-# `crann.k3s` (asserted enabled) rather than folding into it, since GPU
-# support is optional and orthogonal to running k3s at all.
+# k3s-nvidia, NixOS-class module. Lets a k3s agent run GPU pods through the
+# NVIDIA container runtime in CDI mode. Layers on `crann.k3s` (asserted
+# enabled), since GPU support is optional. The driver itself is the host's
+# business (`hardware.nvidia.*`); this module needs one to be present.
 #
-# `hardware.nvidia-container-toolkit` already exists in nixpkgs, but only
-# wires up Docker/Podman's CDI integration — k3s's bundled containerd needs
-# its own runtime stanza and RuntimeClass, which is what this module adds.
+# How it fits together:
 #
-# The nvidia-container-toolkit package here is pinned via nixpkgs-multiverse
-# to 1.18.0 rather than defaulting to `pkgs.nvidia-container-toolkit`: that's
-# the version validated in blueprint's original k3s-agent-gpu module (pulled
-# there from a separate nixos-25.11 pin, because the toolkit moves faster
-# than most consumers' nixpkgs carries a working build of it). The
-# multiverse module only ever installs derivations — see its docs — so this
-# stays safe under `home-manager.useGlobalPkgs`.
-# `crann.k3s-nvidia.package` stays overridable for a host that wants a
-# different version or its own nixpkgs' build.
-{ inputs, ... }:
+# - `hardware.nvidia-container-toolkit` (nixpkgs) generates a CDI spec for
+#   the host's GPUs at boot (/run/cdi/nvidia-container-toolkit.json, unit
+#   nvidia-container-toolkit-cdi-generator). The spec lists the device
+#   nodes, the driver libraries under /nix/store and the hooks, with paths
+#   that are right for NixOS.
+# - The toolkit's runtimes go on k3s's service PATH. k3s looks the binaries
+#   up there at start (pkg/agent/containerd/runtimes.go) and registers the
+#   `nvidia`, `nvidia-cdi` and `nvidia-experimental` handlers in the
+#   containerd config it generates itself, in containerd 2's v3 format.
+#   No containerd template: an earlier version of this module wrote
+#   config.toml.tmpl with the v2 plugin path, which made k3s fall back to
+#   a v2 config on containerd 2.
+# - /etc/nvidia-container-runtime/config.toml sets mode = "cdi", so the
+#   `nvidia` handler (the RuntimeClass k3s ships) resolves devices from the
+#   CDI spec as well. Its default, "auto", picks legacy mode, which calls
+#   nvidia-container-cli and ldconfig and doesn't work on NixOS: pods got
+#   the driver libraries but no nvidia-smi.
+#
+# In a pod, NVIDIA_VISIBLE_DEVICES then names CDI devices of kind
+# nvidia.com/gpu: `all`, an index such as `0` (the spec's default
+# device-name-strategy), or a full name such as `nvidia.com/gpu=all`.
+#
+# Not set here: the node label the device plugin's affinity looks for
+# (`nvidia.com/gpu.present=true`). k3s applies --node-label only when a node
+# first registers, so an existing node needs `kubectl label`.
+{ ... }:
 {
   flake.modules.nixos.k3s-nvidia =
     {
@@ -27,24 +41,13 @@
     }:
     let
       cfg = config.crann.k3s-nvidia;
+      tools = lib.getOutput "tools" cfg.package;
     in
     {
-      imports = [ inputs.multiverse.nixosModules.default ];
-
       options.crann.k3s-nvidia = {
-        enable = lib.mkEnableOption "the NVIDIA container runtime for k3s (GPU-scheduled agent workloads)";
+        enable = lib.mkEnableOption "the NVIDIA container runtime (CDI mode) for k3s GPU workloads";
 
-        package = lib.mkOption {
-          type = lib.types.package;
-          default = config.multiverse.pinned.nvidia-container-toolkit;
-          defaultText = lib.literalExpression "config.multiverse.pinned.nvidia-container-toolkit";
-          description = ''
-            The nvidia-container-toolkit package. Defaults to 1.18.0, pinned
-            via nixpkgs-multiverse rather than the consumer's own nixpkgs —
-            the toolkit moves faster than most nixpkgs pins carry a working
-            build of it.
-          '';
-        };
+        package = lib.mkPackageOption pkgs "nvidia-container-toolkit" { };
       };
 
       config = lib.mkIf cfg.enable {
@@ -55,47 +58,39 @@
           }
         ];
 
-        multiverse.enable = true;
-        multiverse.pins.nvidia-container-toolkit = "1.18.0";
-
         hardware.nvidia-container-toolkit = {
           enable = true;
           package = cfg.package;
           mount-nvidia-executables = true;
         };
 
-        systemd.tmpfiles.rules = [
-          "L+ /usr/bin/nvidia-ctk - - - - ${lib.getExe' cfg.package "nvidia-ctk"}"
-        ];
+        systemd.services.k3s = {
+          # k3s registers the nvidia runtimes it finds on its own PATH.
+          path = [ tools ];
+          # Start k3s after the CDI spec exists, so the first GPU pods
+          # after a boot find their devices.
+          wants = [ "nvidia-container-toolkit-cdi-generator.service" ];
+          after = [ "nvidia-container-toolkit-cdi-generator.service" ];
+        };
 
-        services.k3s.containerdConfigTemplate = ''
-          {{ template "base" . }}
+        environment.etc."nvidia-container-runtime/config.toml".text = ''
+          [nvidia-container-runtime]
+          mode = "cdi"
 
-          [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.nvidia]
-            privileged_without_host_devices = false
-            runtime_engine = ""
-            runtime_root = ""
-            runtime_type = "io.containerd.runc.v2"
-
-          [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.nvidia.options]
-            BinaryName = "${lib.getOutput "tools" cfg.package}/bin/nvidia-container-runtime"
+          [nvidia-container-runtime.modes.cdi]
+          default-kind = "nvidia.com/gpu"
+          spec-dirs = ["/etc/cdi", "/var/run/cdi"]
         '';
 
-        environment.systemPackages = [
-          cfg.package
-          pkgs.libnvidia-container
-          pkgs.runc
+        # The earlier version's template is a symlink the NixOS k3s module
+        # leaves behind when containerdConfigTemplate goes back to null; k3s
+        # would keep rendering it (v2, old toolkit path). Remove it unless a
+        # host sets its own template.
+        systemd.tmpfiles.rules = lib.mkIf (config.services.k3s.containerdConfigTemplate == null) [
+          "r /var/lib/rancher/k3s/agent/etc/containerd/config.toml.tmpl"
         ];
 
-        environment.etc."nvidia/nvidia.yaml".text = ''
-          apiVersion: node.k8s.io/v1
-          handler: nvidia
-          kind: RuntimeClass
-          metadata:
-            labels:
-              app.kubernetes.io/component: gpu-operator
-            name: nvidia
-        '';
+        environment.systemPackages = [ tools ];
       };
     };
 }
