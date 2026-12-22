@@ -64,7 +64,7 @@ export interface Config {
   bridge: SessionTemplate;
   notify?: NotifyConfig | null;
   incidents?: IncidentsConfig | null;
-  // Hours after its last activity before a relay-created session is deleted.
+  // Hours after its last activity before a relay-created session is archived.
   retention?: { watchHours: number; patrolHours: number } | null;
 }
 
