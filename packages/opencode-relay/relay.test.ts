@@ -389,3 +389,77 @@ describe("bridge MCP", () => {
     expect(res[0].id).toBe(1);
   });
 });
+
+describe("incident tools", () => {
+  function setup(code = 0) {
+    const dir = mkdtempSync(join(tmpdir(), "relay-inc-"));
+    const calls: { argv: string[]; body?: string }[] = [];
+    const r = createRelay({
+      config: { ...config(join(dir, "state.json")), incidents: { command: ["python3", "/x/log-incident.py"] } },
+      opencode: new FakeOpencode(),
+      state: new StateStore(join(dir, "state.json")),
+      token: Buffer.from(TOKEN),
+      log: () => {},
+      runner: async (argv) => {
+        const i = argv.indexOf("--body-file");
+        calls.push({ argv, body: i >= 0 ? require("node:fs").readFileSync(argv[i + 1], "utf8") : undefined });
+        return { code, stdout: argv.includes("--open") ? "2026-12-22-x\tA\tobj\n" : "ok", stderr: "" };
+      },
+    });
+    const call = async (name: string, args: unknown) =>
+      (await (await r(post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }))).json()) as any;
+    const list = async () =>
+      ((await (await r(post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list" }))).json()) as any).result.tools.map((t: any) => t.name);
+    return { calls, call, list };
+  }
+
+  test("only listed when configured", async () => {
+    expect(await setup().list()).toEqual(["escalate", "notify_admiral", "list_open_incidents", "log_incident"]);
+    const plain = (await (await handle(post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list" }))).json()) as any;
+    expect(plain.result.tools).toHaveLength(2);
+  });
+
+  test("list_open_incidents runs --open", async () => {
+    const { calls, call } = setup();
+    const res = await call("list_open_incidents", {});
+    expect(calls[0].argv).toEqual(["python3", "/x/log-incident.py", "--open"]);
+    expect(res.result.content[0].text).toContain("2026-12-22-x");
+  });
+
+  test("create runs a dry run, then the write, with the body in a temp file that is removed", async () => {
+    const { calls, call } = setup();
+    const res = await call("log_incident", {
+      slug: "cilium-stuck", title: "Cilium stuck", status: "open", alert: "ArgoCD app unhealthy",
+      object: "cilium", summary: "pod pending on a deleted node", body: "## Timeline\n- 17:00 fired",
+    });
+    expect(res.result.isError).toBeUndefined();
+    expect(calls).toHaveLength(2);
+    expect(calls[0].argv.at(-1)).toBe("--dry-run");
+    expect(calls[1].argv).not.toContain("--dry-run");
+    expect(calls[1].argv.slice(2, 4)).toEqual(["--slug", "cilium-stuck"]);
+    expect(calls[1].body).toBe("## Timeline\n- 17:00 fired\n");
+    const file = calls[1].argv[calls[1].argv.indexOf("--body-file") + 1];
+    expect(require("node:fs").existsSync(file)).toBe(false);
+  });
+
+  test("update and validation", async () => {
+    const { calls, call } = setup();
+    expect((await call("log_incident", { update: "2026-12-22-cilium-stuck", status: "resolved", summary: "node deleted" })).result.isError).toBeUndefined();
+    expect(calls[1].argv.slice(2)).toEqual(["--update", "2026-12-22-cilium-stuck", "--status", "resolved", "--summary", "node deleted"]);
+    for (const bad of [
+      { update: "../../etc/passwd", status: "resolved" },
+      { update: "2026-12-22-x" },
+      { slug: "Bad Slug", title: "t", status: "open", alert: "a", object: "o", summary: "s", body: "b" },
+      { slug: "ok", title: "t", status: "nope", alert: "a", object: "o", summary: "s", body: "b" },
+      { slug: "ok", title: "t", status: "open", alert: "a", object: "o", summary: "s" },
+    ]) expect((await call("log_incident", bad)).result.isError).toBe(true);
+    expect(calls).toHaveLength(2); // nothing ran for the bad ones
+  });
+
+  test("a failing command is an error result", async () => {
+    const { call } = setup(1);
+    const res = await call("list_open_incidents", {});
+    expect(res.result.isError).toBe(true);
+    expect(res.result.content[0].text).toContain("exited 1");
+  });
+});

@@ -12,15 +12,19 @@
 //                       session (later: the bridge MCP). Queued into the
 //                       bridge session, created on demand.
 // - POST /mcp           The bridge MCP server (streamable HTTP, stateless,
-//                       JSON responses): `escalate` and `notify_admiral`.
+//                       JSON responses): `escalate`, `notify_admiral`, and,
+//                       with `incidents` configured, `list_open_incidents` and
+//                       `log_incident` (an external command, e.g. a vault
+//                       incident script).
 // - GET  /healthz       Liveness, no auth.
 //
 // Every POST needs the bearer token. Event text is untrusted: it is cleaned
 // (control and bidi characters, length) and delivered as synthetic input, not
 // as the user's prompt.
 import { timingSafeEqual } from "node:crypto";
-import { readFileSync, writeFileSync, renameSync, mkdirSync } from "node:fs";
-import { dirname } from "node:path";
+import { readFileSync, writeFileSync, renameSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 
 export const MAX_BODY = 1024 * 1024;
 const MAX_FIELD = 500;
@@ -59,6 +63,17 @@ export interface Config {
   watch: SessionTemplate;
   bridge: SessionTemplate;
   notify?: NotifyConfig | null;
+  incidents?: IncidentsConfig | null;
+}
+
+// An incident-log command (argv, no shell). The relay appends:
+//   --open                                          list open incidents
+//   --slug S --title T --status X --alert A --object O --summary M --body-file F
+//   --update NAME [--status X] [--summary M] [--body-file F]
+// and runs each write with --dry-run first.
+export interface IncidentsConfig {
+  command: string[];
+  timeoutSeconds?: number;
 }
 
 // Push notifications through Home Assistant's REST API.
@@ -370,12 +385,32 @@ export function isQuiet(d: Date, cfg: Pick<NotifyConfig, "timeZone" | "quietStar
 
 // ---------- relay ----------
 
+export interface CommandResult {
+  code: number;
+  stdout: string;
+  stderr: string;
+}
+export type Runner = (argv: string[], timeoutMs: number) => Promise<CommandResult>;
+
+export const runCommand: Runner = async (argv, timeoutMs) => {
+  const proc = Bun.spawn(argv, { stdout: "pipe", stderr: "pipe", stdin: "ignore" });
+  const timer = setTimeout(() => proc.kill(), timeoutMs);
+  const [stdout, stderr, code] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  clearTimeout(timer);
+  return { code, stdout, stderr };
+};
+
 export interface RelayDeps {
   config: Config;
   opencode: Opencode;
   state: StateStore;
   token: Buffer | null;
   notifier?: Notifier | null;
+  runner?: Runner;
   log?: (msg: string) => void;
   now?: () => Date;
 }
@@ -563,7 +598,82 @@ export function createRelay(deps: RelayDeps) {
     },
   ];
 
+  const statuses = ["open", "resolved", "false-alarm"];
+  if (config.incidents) {
+    tools.push(
+      {
+        name: "list_open_incidents",
+        description:
+          "List open incidents in the vault (name, alert, object per line). Open incidents are the memory of what is under investigation across sessions.",
+        inputSchema: { type: "object", properties: {}, additionalProperties: false },
+      } as any,
+      {
+        name: "log_incident",
+        description:
+          "Create or update an incident note in the vault. Create: slug, title, status, alert, object, summary and body (Timeline, Evidence, Cause, Next steps sections in Markdown; no secrets or log dumps). Update: update (the note name, e.g. 2026-12-22-cilium-stuck) plus status, summary and/or body to append. Use the same object form every time (Gatus endpoint_key, <namespace>/<cluster>, the ArgoCD app name). Close an incident only after re-checking it is fixed.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            update: { type: "string", description: "Existing note name to update instead of creating one." },
+            slug: { type: "string", description: "lowercase-hyphenated, for a new note" },
+            title: { type: "string" },
+            status: { type: "string", enum: statuses },
+            alert: { type: "string" },
+            object: { type: "string" },
+            summary: { type: "string", description: "One line: cause and outcome." },
+            body: { type: "string", description: "Markdown body (new note) or a note to append (update)." },
+          },
+          additionalProperties: false,
+        },
+      } as any,
+    );
+  }
+
   const severity = (v: unknown, dflt: string) => (severities.includes(String(v)) ? String(v) : dflt);
+  const runner = deps.runner ?? runCommand;
+
+  async function incidents(extra: string[]): Promise<string> {
+    const cfg = config.incidents!;
+    const r = await runner([...cfg.command, ...extra], (cfg.timeoutSeconds ?? 180) * 1000);
+    const out = `${r.stdout}${r.stderr ? `\n${r.stderr}` : ""}`.trim().slice(-3000);
+    if (r.code !== 0) throw new Error(`incident command exited ${r.code}: ${out}`);
+    return out;
+  }
+
+  async function logIncident(args: Record<string, unknown>): Promise<string> {
+    const str = (k: string, max = 300) => (typeof args[k] === "string" && args[k] ? clean(args[k], max) : undefined);
+    const status = args.status === undefined ? undefined : statuses.includes(String(args.status)) ? String(args.status) : null;
+    if (status === null) throw new Error(`status must be one of ${statuses.join(", ")}`);
+    const argv: string[] = [];
+    const update = str("update", 100);
+    if (update) {
+      if (!/^\d{4}-\d{2}-\d{2}-[a-z0-9-]{1,80}$/.test(update)) throw new Error("update must be a note name like 2026-12-22-some-slug");
+      argv.push("--update", update);
+      if (status) argv.push("--status", status);
+      if (str("summary")) argv.push("--summary", str("summary")!);
+      if (!status && !str("summary") && !args.body) throw new Error("an update needs status, summary or body");
+    } else {
+      const slug = str("slug", 80);
+      if (!slug || !/^[a-z0-9][a-z0-9-]{0,79}$/.test(slug)) throw new Error("slug must be lowercase-hyphenated");
+      for (const k of ["title", "alert", "object", "summary"]) if (!str(k)) throw new Error(`${k} is required for a new incident`);
+      if (!status) throw new Error("status is required for a new incident");
+      if (!args.body) throw new Error("body is required for a new incident");
+      argv.push("--slug", slug, "--title", str("title", 120)!, "--status", status, "--alert", str("alert", 200)!,
+        "--object", str("object", 200)!, "--summary", str("summary")!);
+    }
+    const dir = args.body ? mkdtempSync(join(tmpdir(), "relay-incident-")) : null;
+    try {
+      if (dir) {
+        const file = join(dir, "body.md");
+        writeFileSync(file, cleanBlock(args.body, 8000) + "\n", { mode: 0o600 });
+        argv.push("--body-file", file);
+      }
+      await incidents([...argv, "--dry-run"]);
+      return await incidents(argv);
+    } finally {
+      if (dir) rmSync(dir, { recursive: true, force: true });
+    }
+  }
 
   async function callTool(name: string, args: Record<string, unknown>): Promise<string> {
     if (name === "escalate") {
@@ -589,6 +699,8 @@ export function createRelay(deps: RelayDeps) {
         cleanBlock(args.message, 1500) + (options.length ? `\n\nOptions:\n${options.map((o, i) => `${i + 1}. ${o}`).join("\n")}` : "");
       return `Notification ${await notifyAdmiral({ title: clean(args.title, 120), message, severity: severity(args.severity, "info") })}.`;
     }
+    if (config.incidents && name === "list_open_incidents") return (await incidents(["--open"])) || "No open incidents.";
+    if (config.incidents && name === "log_incident") return logIncident(args);
     throw new Error(`unknown tool ${name}`);
   }
 
