@@ -111,6 +111,11 @@
                 "grafana_list_*"
                 "home-assistant_search__search"
               ];
+              patrols.cluster = {
+                schedule = "*-*-* 08:30:00 Europe/Dublin";
+                title = "Cluster patrol";
+                text = "Check Argo CD apps and nodes.";
+              };
               incidents.command = [
                 "python3"
                 "/home/test/ops/log-incident.py"

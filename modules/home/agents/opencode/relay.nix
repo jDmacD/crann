@@ -202,6 +202,45 @@
           );
         }
       );
+      patrolServices = lib.mapAttrs' (
+        name: patrol:
+        lib.nameValuePair "opencode-relay-patrol-${name}" {
+          Unit = {
+            Description = "opencode-relay patrol: ${name}";
+            After = [ "opencode-relay.service" ];
+          };
+          Service = {
+            Type = "oneshot";
+            ExecStart = toString (
+              pkgs.writeShellScript "opencode-relay-patrol-${name}" ''
+                set -eu
+                body=$(${lib.getExe pkgs.jq} -n \
+                  --arg key "${name}-$(date -u +%Y%m%dT%H%M)" \
+                  --arg title ${lib.escapeShellArg patrol.title} \
+                  --arg text ${lib.escapeShellArg patrol.text} \
+                  '{key: $key, title: $title, text: $text, severity: "info"}')
+                exec ${lib.getExe pkgs.curl} -fsS --max-time 60 \
+                  ${
+                    lib.optionalString (
+                      cfg.tokenFile != null
+                    ) ''--oauth2-bearer "$(cat ${lib.escapeShellArg cfg.tokenFile})"''
+                  } \
+                  -H "content-type: application/json" \
+                  --data "$body" http://${relayHost}:${toString cfg.port}/event/patrol
+              ''
+            );
+          };
+        }
+      ) cfg.patrols;
+
+      patrolTimers = lib.mapAttrs' (
+        name: patrol:
+        lib.nameValuePair "opencode-relay-patrol-${name}" {
+          Unit.Description = "opencode-relay patrol: ${name}";
+          Timer.OnCalendar = patrol.schedule;
+          Install.WantedBy = [ "timers.target" ];
+        }
+      ) cfg.patrols;
     in
     {
       options.crann.agents.opencode.relay = {
@@ -289,6 +328,34 @@
             Register the relay as the `bridge` MCP server in OpenCode (through
             crann.agents.opencode.extraMcpServers, with tokenFile as its bearer
             token) and allow watch sessions its `escalate` tool.
+          '';
+        };
+
+        patrols = lib.mkOption {
+          type = lib.types.attrsOf (
+            lib.types.submodule {
+              options = {
+                schedule = lib.mkOption {
+                  type = lib.types.either lib.types.str (lib.types.listOf lib.types.str);
+                  example = "*-*-* 08:30:00 Europe/Dublin";
+                  description = "systemd OnCalendar expression(s).";
+                };
+                title = lib.mkOption {
+                  type = lib.types.str;
+                  description = "Short title of the patrol order.";
+                };
+                text = lib.mkOption {
+                  type = lib.types.lines;
+                  description = "The patrol order: what to check and what counts as a problem.";
+                };
+              };
+            }
+          );
+          default = { };
+          description = ''
+            Scheduled patrols: a user timer per entry posts the order to the
+            relay's /event/patrol with a key unique to the run, so each run gets
+            a fresh watch session. Needs tokenFile when the relay requires one.
           '';
         };
 
@@ -511,18 +578,22 @@
           };
         };
 
-        systemd.user.services.opencode-relay = {
-          Unit = {
-            Description = "Relay events into OpenCode sessions";
-            After = [ "opencode.service" ] ++ cfg.after;
-            Wants = cfg.after;
+        systemd.user.timers = patrolTimers;
+
+        systemd.user.services = patrolServices // {
+          opencode-relay = {
+            Unit = {
+              Description = "Relay events into OpenCode sessions";
+              After = [ "opencode.service" ] ++ cfg.after;
+              Wants = cfg.after;
+            };
+            Service = {
+              ExecStart = "${lib.getExe cfg.package} ${configFile}";
+              Restart = "on-failure";
+              RestartSec = 10;
+            };
+            Install.WantedBy = [ "default.target" ];
           };
-          Service = {
-            ExecStart = "${lib.getExe cfg.package} ${configFile}";
-            Restart = "on-failure";
-            RestartSec = 10;
-          };
-          Install.WantedBy = [ "default.target" ];
         };
       };
     };
