@@ -411,8 +411,11 @@ export function createRelay(deps: RelayDeps) {
     return id;
   }
 
-  const withInstructions = (template: SessionTemplate, text: string) =>
-    template.instructions ? `${template.instructions.trim()}\n\n${text}` : text;
+  // The session ID lets a watch name itself when it escalates.
+  const withInstructions = (template: SessionTemplate, id: string, text: string) =>
+    template.instructions
+      ? `${template.instructions.trim()}\n\nThis session's ID is ${id}; pass it as \`session\` when you escalate.\n\n${text}`
+      : text;
 
   // Deliver to the group's watch session, creating it if missing or gone.
   async function deliverToGroup(
@@ -438,7 +441,7 @@ export function createRelay(deps: RelayDeps) {
       let first = text;
       if (!id) {
         id = await open(config.watch, title, { starship: "watch", group: clean(groupKey, 100) });
-        first = withInstructions(config.watch, text);
+        first = withInstructions(config.watch, id, text);
       }
       await opencode.synthetic(id, first, description, metadata);
       if (forget) delete s.groups[groupKey];
@@ -458,7 +461,7 @@ export function createRelay(deps: RelayDeps) {
         id = await open(config.bridge, "bridge", { starship: "bridge" });
         s.bridge = id;
         state.save(s);
-        first = withInstructions(config.bridge, text);
+        first = withInstructions(config.bridge, id, text);
       }
       await opencode.synthetic(id, first, description, metadata);
       return id;
@@ -531,6 +534,7 @@ export function createRelay(deps: RelayDeps) {
           evidence: { type: "string", description: "Queries, objects, timestamps (UTC) and findings." },
           severity: { type: "string", enum: severities, default: "warning" },
           alert: { type: "string", description: "The alert or event this is about, e.g. its alertname." },
+          session: { type: "string", description: "Your own session ID (given in your instructions), so the Captain can read your session." },
         },
         required: ["summary"],
         additionalProperties: false,
@@ -567,7 +571,12 @@ export function createRelay(deps: RelayDeps) {
       const summary = args.alert ? `[${clean(args.alert, 80)}] ${args.summary}` : String(args.summary);
       const sev = severity(args.severity, "warning");
       const id = await deliverToBridge(
-        formatEscalation({ summary, evidence: args.evidence as string | undefined, severity: sev }),
+        formatEscalation({
+          summary,
+          evidence: args.evidence as string | undefined,
+          severity: sev,
+          session: typeof args.session === "string" && /^ses_[A-Za-z0-9]{1,60}$/.test(args.session) ? args.session : undefined,
+        }),
         "escalation",
         { source: "escalation", severity: sev },
       );
