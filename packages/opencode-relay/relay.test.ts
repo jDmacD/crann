@@ -115,7 +115,8 @@ describe("grafana", () => {
     expect(s.title).toBe("watch: PostgresBackup");
     expect(s.template.model.id).toBe("haiku");
     expect(s.messages).toHaveLength(1);
-    expect(s.messages[0].startsWith("You are the watch.\n\n<event source=\"grafana\" status=\"firing\"")).toBe(true);
+    expect(s.messages[0].startsWith(`You are the watch.\n\nThis session's ID is ${session};`)).toBe(true);
+    expect(s.messages[0]).toContain('\n\n<event source="grafana" status="firing"');
     expect(s.messages[0]).toContain("summary: backup failed");
   });
 
@@ -345,7 +346,7 @@ describe("bridge MCP", () => {
         jsonrpc: "2.0",
         id: 4,
         method: "tools/call",
-        params: { name: "escalate", arguments: { summary: "CNPG primary down", evidence: "pod central-3 CrashLoop", alert: "PostgresDown", severity: "critical" } },
+        params: { name: "escalate", arguments: { summary: "CNPG primary down", evidence: "pod central-3 CrashLoop", alert: "PostgresDown", severity: "critical", session: "ses_watch123" } },
       })
     ).json()) as any;
     expect(res.result.isError).toBeUndefined();
@@ -354,6 +355,19 @@ describe("bridge MCP", () => {
     const msg = fake.sessions.get(bridge)!.messages[0];
     expect(msg).toContain('<event source="escalation" severity="critical"');
     expect(msg).toContain("[PostgresDown] CNPG primary down");
+    expect(msg).toContain('from="ses_watch123"');
+  });
+
+  test("a malformed session ID is dropped", async () => {
+    await rpc({
+      jsonrpc: "2.0",
+      id: 6,
+      method: "tools/call",
+      params: { name: "escalate", arguments: { summary: "x", session: 'ses_1" injected="1' } },
+    });
+    const msg = fake.sessions.get(state.load().bridge!)!.messages[0];
+    expect(msg).toContain('from=""');
+    expect(msg).not.toContain("injected");
   });
 
   test("tool errors come back as isError results", async () => {
