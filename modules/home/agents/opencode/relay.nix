@@ -9,8 +9,9 @@
 #   escalations ───────────▶ relay ──▶ bridge session (created on demand)
 #
 # The relay is also the `bridge` MCP server (POST /mcp), registered for
-# OpenCode only: `escalate` (watch → bridge session) and `notify_admiral`
-# (push through Home Assistant, with quiet hours and a rate limit).
+# OpenCode only: `escalate` (watch → bridge session), `notify_admiral`
+# (push through Home Assistant, with quiet hours and a rate limit) and, with
+# relay.incidents.command, `list_open_incidents` and `log_incident`.
 #
 # A watch session's permissions start from "deny everything", then allow
 # skills and the MCP tools in watch.allowTools (`<server>_<tool>` names); a
@@ -123,11 +124,21 @@
           effect = "allow";
         }
       ]
-      ++ map (action: {
-        inherit action;
-        resource = "*";
-        effect = "allow";
-      }) (cfg.watch.allowTools ++ lib.optional cfg.mcp.enable "bridge_escalate")
+      ++
+        map
+          (action: {
+            inherit action;
+            resource = "*";
+            effect = "allow";
+          })
+          (
+            cfg.watch.allowTools
+            ++ lib.optional cfg.mcp.enable "bridge_escalate"
+            ++ lib.optionals (cfg.mcp.enable && cfg.incidents.command != null) [
+              "bridge_list_open_incidents"
+              "bridge_log_incident"
+            ]
+          )
       ++ cfg.watch.extraPermissions;
 
       template = s: permissions: {
@@ -175,6 +186,13 @@
                   ;
                 quietStart = cfg.notify.quietHours.start;
                 quietEnd = cfg.notify.quietHours.end;
+              }
+            else
+              null;
+          incidents =
+            if cfg.incidents.command != null then
+              {
+                inherit (cfg.incidents) command timeoutSeconds;
               }
             else
               null;
@@ -272,6 +290,32 @@
             crann.agents.opencode.extraMcpServers, with tokenFile as its bearer
             token) and allow watch sessions its `escalate` tool.
           '';
+        };
+
+        incidents = {
+          command = lib.mkOption {
+            type = lib.types.nullOr (lib.types.listOf lib.types.str);
+            default = null;
+            example = [
+              "python3"
+              "/home/alice/ops/log-incident.py"
+            ];
+            description = ''
+              An incident-log command (argv, run without a shell) behind the
+              bridge's `list_open_incidents` and `log_incident` tools, which
+              watch sessions are then allowed. The relay appends `--open`, or
+              `--slug … --title … --status … --alert … --object … --summary …
+              --body-file …`, or `--update <name> …`, and runs each write with
+              `--dry-run` first. It runs with the unit's environment (the
+              user's PATH).
+            '';
+          };
+
+          timeoutSeconds = lib.mkOption {
+            type = lib.types.ints.positive;
+            default = 180;
+            description = "Time limit for one run of the incident command.";
+          };
         };
 
         notify = {

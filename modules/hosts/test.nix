@@ -99,6 +99,10 @@
                 "grafana_list_*"
                 "home-assistant_search__search"
               ];
+              incidents.command = [
+                "python3"
+                "/home/test/ops/log-incident.py"
+              ];
               notify = {
                 enable = true;
                 url = "https://homeassistant.example.invalid";
