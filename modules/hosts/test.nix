@@ -92,6 +92,15 @@
               publicUrl = "https://opencode.example.invalid";
               after = [ "sops-nix.service" ];
             };
+            relay = {
+              enable = true;
+              tokenFile = "/run/secrets/opencode_relay_token";
+              after = [ "sops-nix.service" ];
+              watch.allowTools = [
+                "grafana_list_*"
+                "home-assistant_search__search"
+              ];
+            };
           };
 
           crann.shells.enable = true;
