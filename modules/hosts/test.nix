@@ -64,6 +64,10 @@
 
             Say hello.
           '';
+          crann.agents.mcp.github = {
+            enable = true;
+            tokenFile = "/run/secrets/github_mcp_token";
+          };
           crann.agents.mcp.grafana = {
             enable = true;
             url = "https://grafana.example.invalid";
