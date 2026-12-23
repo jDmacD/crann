@@ -878,7 +878,11 @@ export function createRelay(deps: RelayDeps) {
     tools.push({
       name: "post_report",
       description:
-        "Post a short result for a TV screen, e.g. \"Media patrol complete, nothing stuck\". No secrets.",
+        "Post a short result for a TV screen, written like a Star Trek TNG duty officer's log: calm, brief, professional. " +
+        "title: the plain fact, naming the real service or device, e.g. \"Media patrol complete: queues clear\". " +
+        "text: one sentence in voice with the real numbers, e.g. \"All 6 download queues are moving and Jellyfin answers hails. No action required.\" " +
+        "At most one Trek flourish per entry. Never rename real things or invent events, and never let the theme hide a problem: state faults plainly first. " +
+        "No character names, no stardates (the screen adds those), no secrets.",
       inputSchema: {
         type: "object",
         properties: {
