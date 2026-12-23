@@ -447,8 +447,12 @@
 
           k = lib.mkOption {
             type = lib.types.ints.between 1 1000;
-            default = 3;
-            description = "Reciprocal rank fusion constant: a page scores 1/(k + rank) in each list.";
+            default = 60;
+            description = ''
+              Reciprocal rank fusion constant: a page scores 1/(k + rank) in each
+              list. A small k favours each list's first hits. 60 won a blind test
+              on the technodrome vault (2026-12-23), narrowly.
+            '';
           };
 
           depth = lib.mkOption {

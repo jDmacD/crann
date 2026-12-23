@@ -429,7 +429,7 @@ class Config:
     plugin: str
     ollama: object
     mode: str = "hybrid"
-    k: int = 3
+    k: int = 60
     depth: int = 50
 
 
@@ -762,7 +762,7 @@ def main(argv=None):
     parser.add_argument("--ollama-url", default="http://127.0.0.1:11434")
     parser.add_argument("--model", default="nomic-embed-text-v2-moe")
     parser.add_argument("--mode", choices=MODES, default="hybrid")
-    parser.add_argument("--k", type=positive, default=3)
+    parser.add_argument("--k", type=positive, default=60)
     parser.add_argument("--depth", type=positive, default=50)
     parser.add_argument("--bwrap", help="run inside this bubblewrap")
     parser.add_argument("command", choices=("serve", "index"))
