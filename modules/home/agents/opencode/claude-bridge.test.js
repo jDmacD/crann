@@ -129,6 +129,51 @@ test("{file:} values are read at load time; an unreadable one drops the server",
   assert.equal(mcp.broken, undefined)
 })
 
+const message = (role, text) => ({ role, content: [{ type: "text", text }] })
+const structured = "This is your last step: only structured_output will run. Call structured_output now with your result."
+
+test("the step-limit prompt is sent as a user message, without hooks too", async () => {
+  const { hooks } = await load({})
+  for (const text of [
+    "CRITICAL - MAXIMUM STEPS REACHED\n\nThe maximum number of steps allowed for this task has been reached.",
+    "This is your last step: tools won't run. Reply with what you did, what's left, and what to do next.",
+    structured,
+  ]) {
+    const before = [message("user", "go"), { role: "tool", content: [] }]
+    const event = { messages: [...before, message("assistant", text)] }
+    hooks.context(event)
+    assert.deepEqual(event.messages, [...before, message("user", text)])
+  }
+})
+
+test("every other request is left as it is", async () => {
+  const { hooks } = await load({})
+  const prompt = "CRITICAL - MAXIMUM STEPS REACHED"
+  const call = { type: "tool-call", id: "call_1", name: "read", input: {} }
+  for (const messages of [
+    [message("assistant", "Done.")],
+    [message("assistant", `OpenCode says "${prompt}" at the limit.`)],
+    [message("assistant", `It said: ${structured}`)],
+    [{ ...message("assistant", prompt), id: "msg_1" }],
+    [{ role: "assistant", content: [{ type: "text", text: prompt }, call] }],
+    [{ role: "assistant", content: [call] }],
+    [message("assistant", prompt), { role: "tool", content: [] }],
+    [message("assistant", prompt), message("user", "go on")],
+    [],
+    [null],
+    [{ role: "assistant" }],
+    [{ role: "assistant", content: prompt }],
+    [{ role: "assistant", content: [] }],
+    [{ role: "assistant", content: [null] }],
+    [{ role: "assistant", content: [{ type: "text" }] }],
+  ]) {
+    const event = { messages: [...messages] }
+    hooks.context(event)
+    assert.deepEqual(event.messages, messages)
+  }
+  for (const event of [undefined, {}, { messages: "text" }]) hooks.context(event)
+})
+
 test("MCP servers are added without replacing the user's", async () => {
   const server = { type: "local", command: ["theirs"] }
   const { mcp } = await load({ mcpServers: { mine: server, other: server } })
