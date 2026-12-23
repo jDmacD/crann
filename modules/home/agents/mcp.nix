@@ -16,6 +16,14 @@
       g = cfg.mcp.grafana;
       k = cfg.mcp.kubernetes;
 
+      # kubernetes-mcp-server has no flags for these, only a config file. It
+      # holds no credential; the kubeconfig is passed by path in the env.
+      kubernetesConfig = (pkgs.formats.toml { }).generate "kubernetes-mcp-server.toml" {
+        read_only = k.readOnly;
+        inherit (k) toolsets;
+        denied_resources = k.deniedResources;
+      };
+
       homeAssistantContext = ''
         ## Home Assistant MCP
 
@@ -31,6 +39,15 @@
       '';
     in
     {
+      imports = [
+        (lib.mkRemovedOptionModule [ "crann" "agents" "mcp" "kubernetes" "allowedContexts" ] ''
+          kubernetes-mcp-server, which replaced mcp-k8s-go, has no context
+          allowlist: its tools can use every context in the kubeconfig. Point
+          crann.agents.mcp.kubernetes.kubeconfig at a file that holds only the
+          contexts the server may use.
+        '')
+      ];
+
       options.crann.agents.mcp = {
         grafana = {
           enable = lib.mkEnableOption "the official Grafana MCP server (grafana/mcp-grafana)";
@@ -73,9 +90,17 @@
         };
 
         kubernetes = {
-          enable = lib.mkEnableOption "a Kubernetes MCP server (strowk/mcp-k8s-go) as `kubernetes`";
+          enable = lib.mkEnableOption "the Kubernetes MCP server (containers/kubernetes-mcp-server) as `kubernetes`";
 
-          package = lib.mkPackageOption pkgs "mcp-k8s-go" { };
+          package = lib.mkOption {
+            type = lib.types.package;
+            # crann's own package, via withSystem rather than inputs.self.
+            default = withSystem pkgs.stdenv.hostPlatform.system (
+              { config, ... }: config.packages.kubernetes-mcp-server
+            );
+            defaultText = lib.literalExpression "crann.packages.\${system}.kubernetes-mcp-server";
+            description = "The kubernetes-mcp-server package.";
+          };
 
           kubeconfig = lib.mkOption {
             type = lib.types.nullOr lib.types.str;
@@ -84,21 +109,71 @@
             description = ''
               KUBECONFIG for the server. Point it at a least-privilege
               credential (e.g. a ServiceAccount bound to `view`); null uses the
-              environment's. Read at runtime, never copied into the Nix store.
+              environment's. Every context in the file is usable. Read at
+              runtime, never copied into the Nix store.
             '';
           };
 
           readOnly = lib.mkOption {
             type = lib.types.bool;
             default = true;
-            description = "Pass --readonly, which drops every tool that can change the cluster (exec, apply, …).";
+            description = ''
+              Set `read_only`, which registers only tools marked read-only (no
+              exec, create, update or delete). This limits the tools, not the
+              credential: cluster RBAC is the real boundary.
+            '';
           };
 
-          allowedContexts = lib.mkOption {
+          toolsets = lib.mkOption {
             type = lib.types.listOf lib.types.str;
-            default = [ ];
-            example = [ "homelab" ];
-            description = "Contexts the server may use (--allowed-contexts); empty allows all in the kubeconfig.";
+            default = [ "core" ];
+            example = [
+              "core"
+              "helm"
+            ];
+            description = ''
+              Tool groups to enable (`toolsets`). `core` covers pods, events,
+              nodes, namespaces and generic resources. Upstream also enables
+              `config` by default, which can return the kubeconfig's contents
+              to the agent; it is left out here.
+            '';
+          };
+
+          deniedResources = lib.mkOption {
+            type = lib.types.listOf (
+              lib.types.submodule {
+                options = {
+                  group = lib.mkOption {
+                    type = lib.types.str;
+                    default = "";
+                    example = "rbac.authorization.k8s.io";
+                    description = "API group; empty is the core group.";
+                  };
+                  version = lib.mkOption {
+                    type = lib.types.str;
+                    example = "v1";
+                    description = "API version.";
+                  };
+                  kind = lib.mkOption {
+                    type = lib.types.str;
+                    example = "Secret";
+                    description = "Kind; empty matches every kind in the group and version.";
+                  };
+                };
+              }
+            );
+            default = [
+              {
+                group = "";
+                version = "v1";
+                kind = "Secret";
+              }
+            ];
+            description = ''
+              Resource kinds the server refuses to touch (`denied_resources`),
+              whatever the credential allows. Setting this replaces the
+              default, so list Secret again to keep it denied.
+            '';
           };
         };
 
@@ -208,11 +283,10 @@
           (lib.mkIf k.enable {
             programs.mcp.servers.kubernetes = {
               command = lib.getExe k.package;
-              args =
-                lib.optional k.readOnly "--readonly"
-                ++ lib.optional (
-                  k.allowedContexts != [ ]
-                ) "--allowed-contexts=${lib.concatStringsSep "," k.allowedContexts}";
+              args = [
+                "--config"
+                "${kubernetesConfig}"
+              ];
               env = lib.optionalAttrs (k.kubeconfig != null) { KUBECONFIG = k.kubeconfig; };
             };
           })
