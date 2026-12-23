@@ -16,6 +16,10 @@
 // Code, a hook that crashes or times out doesn't block anything. Subagent
 // sessions only get PreToolUse.
 //
+// A hooks.json that fails to load is different: it may hold a guard, so the
+// tools guards cover (GUARDED_TOOLS) are refused until it's fixed. The other
+// plugins' hooks and the MCP servers stay.
+//
 // It also works around two OpenCode bugs, in every session and with or without
 // hooks: the step-limit 400 (fixStepLimitRole), and `cd` with a redirect, which
 // runs without a permission check (guardShell).
@@ -39,20 +43,39 @@ const TOOLS = {
 
 const log = (message) => console.error(`claude-bridge: ${message}`)
 
+// The hooks of each plugin that has them, and the files that wouldn't load.
 export function loadHooks(dirs) {
   const events = {}
+  const broken = []
   for (const root of dirs) {
     const file = join(root, "hooks", "hooks.json")
     if (!existsSync(file)) continue
-    for (const [event, groups] of Object.entries(JSON.parse(readFileSync(file, "utf8")).hooks ?? {}))
-      for (const group of groups)
-        for (const hook of group.hooks ?? [])
-          if (hook.type === "command") (events[event] ??= []).push({ ...hook, matcher: group.matcher, root })
+    try {
+      const found = []
+      for (const [event, groups] of Object.entries(JSON.parse(readFileSync(file, "utf8")).hooks ?? {})) {
+        if (!Array.isArray(groups)) throw new Error(`${event} is not a list`)
+        for (const group of groups) {
+          matches(group.matcher, "") // throws on a bad pattern now, not on each call
+          for (const hook of group.hooks ?? [])
+            if (hook.type === "command") found.push([event, { ...hook, matcher: group.matcher, root }])
+        }
+      }
+      // Only once the whole file has been read.
+      for (const [event, hook] of found) (events[event] ??= []).push(hook)
+    } catch (error) {
+      broken.push(file)
+      log(`hooks left out, ${file}: ${error?.message ?? error}`)
+    }
   }
-  return events
+  return { events, broken }
 }
 
 const matches = (matcher, value) => !matcher || matcher === "*" || new RegExp(`^(?:${matcher})$`).test(value)
+
+// What PreToolUse guards cover: Bash (secret-guard), and Edit and Write (the
+// vault write guard), which toClaudeCalls also makes of a patch. Read tools
+// stay open: neither guard matches them.
+const GUARDED_TOOLS = new Set(["shell", "edit", "write", "patch", "apply_patch"])
 
 function absolute(path, cwd) {
   return resolve(cwd, path.replace(/^~(?=\/|$)/, homedir()))
@@ -372,13 +395,7 @@ export function create(config) {
   return {
     id: "claude-bridge",
     async setup(ctx) {
-      // A broken hooks.json mustn't take the guard below with it.
-      let hooks = {}
-      try {
-        hooks = loadHooks(config.plugins ?? [])
-      } catch (error) {
-        log(`hooks left out: ${error?.message ?? error}`)
-      }
+      const { events: hooks, broken } = loadHooks(config.plugins ?? [])
       const servers = Object.entries(config.mcpServers ?? {}).flatMap(([name, server]) => {
         try {
           return [[name, resolveFiles(server)]]
@@ -405,8 +422,13 @@ export function create(config) {
         return Boolean(value)
       }
 
-      // Always registered, and first: the guard needs no hooks.
+      // Always registered, and first: these two checks need no hooks.
       await ctx.tool.hook("execute.before", async (event) => {
+        if (broken.length && GUARDED_TOOLS.has(event.tool))
+          throw new Error(
+            `Blocked: hooks failed to load from ${broken.join(", ")}, so a guard may be missing. ` +
+              `${event.tool} stays refused until that file is fixed outside OpenCode and OpenCode restarted.`,
+          )
         if (event.tool === "shell") guardShell(event.input)
         if (!hooks.PreToolUse) return
         const { cwd } = await locate(event.sessionID)

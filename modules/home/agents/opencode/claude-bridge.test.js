@@ -170,13 +170,44 @@ test("a redirect on a directory command is refused, without hooks and in subagen
   for (const command of untouched) await assert.doesNotReject(call(command), command)
 })
 
-test("the redirect guard fails closed and survives a broken hooks.json", async () => {
-  const root = claudePlugin({})
-  writeFileSync(join(root, "hooks/hooks.json"), "{")
-  const { hooks } = await load({ plugins: [root] })
-  const call = (input) => hooks["execute.before"]({ sessionID: "ses_1", tool: "shell", input })
-  await assert.rejects(call({}), /check failed/)
-  await assert.rejects(call({ command: "cd . >x" }), /Drop the redirect/)
+test("the redirect guard fails closed", async () => {
+  const { hooks } = await load({})
+  await assert.rejects(hooks["execute.before"]({ sessionID: "ses_1", tool: "shell", input: {} }), /check failed/)
+})
+
+test("a here-document line that reads as cd with a redirect is refused on purpose", async () => {
+  // It is only text to the shell, but skipping bodies alone could be fooled.
+  const { hooks } = await load({})
+  const input = { command: "cat <<EOF >f\ncd . >x\nEOF" }
+  await assert.rejects(hooks["execute.before"]({ sessionID: "ses_1", tool: "shell", input }), /Drop the redirect/)
+})
+
+test("a hooks.json that won't load refuses the guarded tools and keeps the rest", async () => {
+  const unparsable = claudePlugin({})
+  writeFileSync(join(unparsable, "hooks/hooks.json"), "{")
+  const notAList = claudePlugin({ PreToolUse: {} })
+  const badMatcher = claudePlugin({ PreToolUse: [{ matcher: "(", hooks: [command("true")] }] })
+  const good = claudePlugin({
+    PreToolUse: [{ matcher: "Read", hooks: [command(deny)] }],
+    SessionStart: [{ hooks: [command("echo hi")] }],
+  })
+  const server = { type: "local", command: ["x"] }
+  for (const bad of [unparsable, notAList, badMatcher]) {
+    const { hooks, entries, mcp, prompt } = await load({ plugins: [bad, good], mcpServers: { other: server } })
+    const call = (tool, input = {}) => hooks["execute.before"]({ sessionID: "ses_1", tool, input })
+    for (const tool of ["shell", "edit", "write", "patch", "apply_patch"])
+      await assert.rejects(
+        call(tool, { command: "ls" }),
+        (error) => error.message.includes(join(bad, "hooks/hooks.json")) && /outside OpenCode/.test(error.message),
+        tool,
+      )
+    await call("glob")
+    await call("grep")
+    await assert.rejects(call("read", { path: "/x" }), /^Error: no$/)
+    await prompt("msg_A")
+    assert.equal(entries["claude-hooks.session-start"], "hi")
+    assert.deepEqual(mcp.other, server)
+  }
 })
 
 test("SessionStart runs once, UserPromptSubmit every time", async () => {
