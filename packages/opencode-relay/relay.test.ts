@@ -12,7 +12,6 @@ import {
   formatGrafana,
   haNotifier,
   isQuiet,
-  maskAddresses,
   opencodeClient,
 } from "./relay.ts";
 
@@ -655,54 +654,41 @@ describe("feed", () => {
     });
   });
 
-  test("no sensitive field or address reaches the feed", async () => {
+  test("each kind has its title and text; evidence, bodies and session IDs stay off", async () => {
     const { r, call, feed, incidents } = setup();
-    incidents.stdout = "2026-12-22-nas-192-168-1-9\tPing 10.0.0.7 failed\tSECRET-object\n";
+    incidents.stdout = "2026-12-22-nas\tNAS down\tSECRET-object\n";
     await call(
       "escalate",
-      { summary: "SECRET-summary", evidence: "SECRET-evidence", alert: "Down 192.168.1.20", severity: "critical", session: "ses_SECRET" },
+      { summary: "primary down", evidence: "SECRET-evidence", alert: "PostgresDown", severity: "critical", session: "ses_SECRET" },
       "ses_watch",
     );
-    await call("escalate", { summary: "SECRET-summary2" });
-    await r(post("/escalate", { summary: "SECRET-summary3", evidence: "SECRET-e", session: "ses_SECRET" }));
-    await call("notify_admiral", { title: "Disk at fe80::1%eth0", message: "SECRET-message", options: ["SECRET-option"] });
+    await call("escalate", { summary: "disk\nfull" });
+    await r(post("/escalate", { summary: "from a script", evidence: "SECRET-e", session: "ses_SECRET" }));
+    await call("notify_admiral", { title: "Disk", message: "Nearly full.", options: ["SECRET-option"] });
     await call("log_incident", {
-      slug: "nas", title: "NAS 2001:db8::5 down", status: "open", alert: "a",
-      object: "SECRET-object", summary: "SECRET-summary4", body: "SECRET-body",
+      slug: "nas", title: "NAS unreachable", status: "open", alert: "a",
+      object: "SECRET-object", summary: "cable", body: "SECRET-body",
     });
-    await call("log_incident", { update: "2026-12-22-nas-192-168-1-9", status: "resolved", summary: "SECRET-summary5" });
+    await call("log_incident", { update: "2026-12-22-nas", status: "resolved", summary: "replugged" });
     await r(post("/event/patrol", { key: "media-20261223T1000", title: "Media patrol", text: "SECRET-order" }));
-    await call("post_report", { title: `${"x".repeat(70)} 192.168.178.128` });
+    await call("post_report", { title: "x".repeat(100), text: "y".repeat(300) });
     const body = await feed();
-    const text = JSON.stringify(body);
-    for (const leak of ["SECRET", "ses_", "192.168", "192-168", "10.0.0.7", "fe80", "2001:db8"]) {
-      expect(text).not.toContain(leak);
-    }
-    for (const e of body.reports) {
-      expect(e.title.length).toBeLessThanOrEqual(80);
-      for (const k of Object.keys(e)) expect(["id", "at", "kind", "severity", "title", "from", "status"]).toContain(k);
-      expect(["info", "warning"]).toContain(e.severity);
-    }
-    expect(body.reports.map((e: any) => [e.kind, e.title])).toEqual([
-      ["escalation", "Down [ip]"],
-      ["escalation", "Escalation received"],
-      ["escalation", "Escalation received"],
-      ["notification", "Disk at [ip]"],
-      ["incident", "NAS [ip] down"],
-      ["incident", "Ping [ip] failed"],
-      ["patrol", "Media patrol"],
-      ["report", `${"x".repeat(70)} [ip]`],
+    const json = JSON.stringify(body);
+    expect(json).not.toContain("SECRET");
+    expect(json).not.toContain("ses_");
+    expect(body.reports.map((e: any) => [e.kind, e.title, e.text])).toEqual([
+      ["escalation", "PostgresDown", "primary down"],
+      ["escalation", "disk full", "disk full"],
+      ["escalation", "from a script", "from a script"],
+      ["notification", "Disk", "Nearly full."],
+      ["incident", "NAS unreachable", "cable"],
+      ["incident", "NAS down", "replugged"],
+      ["patrol", "Media patrol", undefined],
+      ["report", `${"x".repeat(79)}…`, `${"y".repeat(199)}…`],
     ]);
+    expect(body.reports[0].severity).toBe("warning");
     expect(body.reports[6].from).toBe("patrol media");
-    expect(body.incidents).toEqual([{ name: "2026-12-22-nas-[ip]", alert: "Ping [ip] failed", openedOn: "2026-12-22" }]);
-  });
-
-  test("addresses are masked, times are not", () => {
-    expect(maskAddresses("a 10.1.2.3/24 b ::1 c ::ffff:10.1.2.3 d 2001:0db8:0:0:0:ff00:42:8329")).toBe(
-      "a [ip] b [ip] c [ip] d [ip]",
-    );
-    expect(maskAddresses("ip:2001:db8::1 [fe80::2]:443")).toBe("ip:[ip] [[ip]]:443");
-    expect(maskAddresses("at 12:30:45 on 2026-12-22, std::cout")).toBe("at 12:30:45 on 2026-12-22, std::cout");
+    expect(body.incidents).toEqual([{ name: "2026-12-22-nas", alert: "NAS down", openedOn: "2026-12-22" }]);
   });
 
   test("the sender comes from _meta and the session, never from arguments", async () => {
@@ -766,24 +752,15 @@ describe("feed", () => {
     expect(again.st.load().reports).toHaveLength(3);
   });
 
-  test("post_report is rate-limited per session", async () => {
-    const { call, setClock } = setup();
-    for (let i = 0; i < 6; i++) expect((await call("post_report", { title: "t" }, "ses_watch")).isError).toBeUndefined();
-    expect((await call("post_report", { title: "t" }, "ses_watch")).isError).toBe(true);
-    expect((await call("post_report", { title: "t" }, "ses_sub")).isError).toBeUndefined();
-    setClock("2026-12-22T13:01:00Z");
-    expect((await call("post_report", { title: "t" }, "ses_watch")).isError).toBeUndefined();
-  });
-
   test("incidents come from the full output, never per request, and survive a failed refresh", async () => {
     const { r, feed, runs, incidents } = setup();
     expect((await feed()).incidents).toEqual([]);
     expect(runs).toHaveLength(0);
-    incidents.stdout = Array.from({ length: 60 }, (_, i) => `2026-12-22-incident-${i}\tA \\u00b7 B\t${"o".repeat(60)}`).join("\n");
+    incidents.stdout = Array.from({ length: 60 }, (_, i) => `2026-12-22-incident-${i}\tA B\t${"o".repeat(60)}`).join("\n");
     await r.refreshIncidents();
     const got = (await feed()).incidents;
     expect(got).toHaveLength(60);
-    expect(got[0]).toEqual({ name: "2026-12-22-incident-0", alert: "A · B", openedOn: "2026-12-22" });
+    expect(got[0]).toEqual({ name: "2026-12-22-incident-0", alert: "A B", openedOn: "2026-12-22" });
     incidents.code = 1;
     await r.refreshIncidents();
     expect((await feed()).incidents).toHaveLength(60);

@@ -394,8 +394,8 @@
               `post_report` tool (which watch sessions are then allowed). The
               file holds the feed's bearer token, which must differ from
               relay.tokenFile's and is refused everywhere else. The feed is
-              meant for a screen with no login: it carries short titles with
-              IP addresses masked, not hostnames. Read when the unit starts.
+              meant for a TV screen: short titles and one line of text, for
+              a LAN only. Read when the unit starts.
             '';
           };
 

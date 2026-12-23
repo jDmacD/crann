@@ -18,7 +18,7 @@
 //                       incident script).
 // - GET  /healthz       Liveness, no auth.
 // - GET  /reports       With `reports` configured: a read-only feed of short
-//                       entries and open incidents for a TV with no login.
+//                       entries and open incidents for a TV screen.
 //                       Has its own bearer token, good for nothing else. Adds
 //                       the `post_report` MCP tool.
 //
@@ -154,27 +154,13 @@ const fence = (s: string) => s.replace(/<\/?(event|alert)\b/gi, (m) => m.replace
 
 // ---------- the feed ----------
 
-// The feed is shown on a TV with no login, so everything in it goes through
-// feedText. Only addresses are masked: hostnames and names pass.
-const FEED_TEXT = 80;
+// The feed is shown on a TV: one line per field, cut to fit.
+const FEED_TITLE = 80;
+const FEED_TEXT = 200;
 
-// IPv6 (and, with five or more colons, MAC addresses). A time such as
-// 12:30:45 has neither "::" nor enough colons.
-const IPV6 = /(?<![A-Za-z0-9])[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,}(?:(?:\.\d{1,3}){3})?(?:%[A-Za-z0-9_.-]+)?(?![A-Za-z0-9])/g;
-const IPV4 = /(?<!\d)(?:\d{1,3}\.){3}\d{1,3}(?:\/\d{1,2})?(?!\d)/g;
-// As written in slugs: 192-168-1-20.
-const IPV4_DASHED = /(?<!\d)(?:\d{1,3}-){3}\d{1,3}(?!\d)/g;
-
-export function maskAddresses(s: string): string {
-  return s
-    .replace(IPV6, (m) => ((m.includes("::") && /[0-9a-f]/i.test(m)) || m.split(":").length > 5 ? "[ip]" : m))
-    .replace(IPV4, "[ip]")
-    .replace(IPV4_DASHED, "[ip]");
-}
-
-// Masked before it is cut, so no part of an address survives the cut.
-export function feedText(value: unknown, max = FEED_TEXT): string {
-  const s = maskAddresses(clean(String(value ?? "").normalize("NFKC"), 1000));
+// clean(), but the ellipsis counts towards max.
+export function feedLine(value: unknown, max = FEED_TITLE): string {
+  const s = clean(value, max);
   return s.length > max ? `${s.slice(0, max - 1)}…` : s;
 }
 
@@ -186,6 +172,7 @@ export interface Report {
   kind: ReportKind;
   severity: "info" | "warning";
   title: string;
+  text?: string;
   from: string;
   status?: string;
 }
@@ -203,11 +190,7 @@ export function parseOpenIncidents(stdout: string): OpenIncident[] {
     const fields = line.split("\t");
     const date = fields[0]?.match(/^(\d{4}-\d{2}-\d{2})-[a-z0-9-]+$/)?.[1];
     if (fields.length !== 3 || !date) continue;
-    // The script stores the alert JSON-escaped and only strips the quotes.
-    const alert = fields[1]
-      .replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
-      .replace(/\\(["\\])/g, "$1");
-    out.push({ name: feedText(fields[0]), alert: feedText(alert), openedOn: date });
+    out.push({ name: feedLine(fields[0]), alert: feedLine(fields[1]), openedOn: date });
   }
   return out;
 }
@@ -290,7 +273,7 @@ export interface EscalationPayload {
   evidence?: string;
   severity?: string;
   session?: string;
-  alert?: string; // only used as the feed entry's title
+  alert?: string; // the feed entry's title
 }
 
 export function formatEscalation(e: EscalationPayload): string {
@@ -552,11 +535,10 @@ export function authorised(req: Request, token: Buffer | null): boolean {
 const keyPart = (s: string) => clean(s, 200);
 
 const SESSION_ID = /^ses_[A-Za-z0-9]{1,60}$/;
-const REPORTS_PER_HOUR = 6; // post_report, per session
 
 // "patrol/<name>-<UTC stamp>" (the key the patrol timers send) → "patrol <name>".
 const patrolName = (group: string) =>
-  feedText(`patrol ${group.slice("patrol/".length).replace(/-\d{8}T\d{4,6}Z?$/, "")}`, 40);
+  feedLine(`patrol ${group.slice("patrol/".length).replace(/-\d{8}T\d{4,6}Z?$/, "")}`, 40);
 
 export function createRelay(deps: RelayDeps) {
   const { config, opencode, state } = deps;
@@ -667,7 +649,7 @@ export function createRelay(deps: RelayDeps) {
       const s = await Promise.race([opencode.getSession(sessionID, abort.signal), timeout]);
       const group = s.metadata?.group ?? "";
       let from = "unknown";
-      if (s.parentID) from = feedText(s.agent, 40) || "unknown";
+      if (s.parentID) from = feedLine(s.agent, 40) || "unknown";
       else if (s.metadata?.starship === "watch") from = group.startsWith("patrol/") ? patrolName(group) : "watch";
       if (senders.size >= 500) senders.clear();
       senders.set(sessionID, from);
@@ -684,6 +666,7 @@ export function createRelay(deps: RelayDeps) {
     kind: ReportKind;
     title: unknown;
     fallback: string;
+    text?: unknown;
     severity?: unknown;
     status?: string;
     sessionID?: unknown;
@@ -696,13 +679,15 @@ export function createRelay(deps: RelayDeps) {
   function record(e: Entry): Promise<void> {
     const at = now().getTime();
     const p = recording.then(async () => {
+      const text = feedLine(e.text, FEED_TEXT);
       const report: Report = {
         id: randomUUID(),
         at,
         kind: e.kind,
         // Never critical: the feed doesn't raise alarms.
         severity: e.severity === "warning" || e.severity === "critical" ? "warning" : "info",
-        title: feedText(e.title) || e.fallback,
+        title: feedLine(e.title) || e.fallback,
+        ...(text ? { text } : {}),
         from: e.from ?? (await sender(e.sessionID)),
         ...(e.status ? { status: e.status } : {}),
       };
@@ -722,20 +707,13 @@ export function createRelay(deps: RelayDeps) {
     record(e).catch((err) => log(`report not recorded: ${(err as Error).message}`));
   }
 
-  const posted = new Map<string, number[]>();
-
   async function postReport(args: Record<string, unknown>, sessionID: unknown): Promise<string> {
-    const title = typeof args.title === "string" ? feedText(args.title) : "";
+    const title = typeof args.title === "string" ? feedLine(args.title) : "";
     if (!title) throw new Error("title is required");
     const level = args.severity ?? "info";
     if (level !== "info" && level !== "warning") throw new Error("severity must be info or warning");
-    const key = typeof sessionID === "string" && SESSION_ID.test(sessionID) ? sessionID : "";
-    const hour = now().getTime() - 3600_000;
-    const times = (posted.get(key) ?? []).filter((t) => t >= hour);
-    if (times.length >= REPORTS_PER_HOUR) throw new Error(`no more than ${REPORTS_PER_HOUR} reports an hour`);
-    if (posted.size >= 500) posted.clear();
-    posted.set(key, [...times, now().getTime()]);
-    await record({ kind: "report", title, fallback: "Report", severity: level, sessionID });
+    const text = typeof args.text === "string" ? args.text : undefined;
+    await record({ kind: "report", title, text, fallback: "Report", severity: level, sessionID });
     return "Posted to the feed.";
   }
 
@@ -762,7 +740,7 @@ export function createRelay(deps: RelayDeps) {
     // Fields are picked one by one, whatever the state file holds.
     const reports = (state.load().reports ?? [])
       .slice(-maxReports)
-      .map(({ id, at, kind, severity, title, from, status }) => ({ id, at, kind, severity, title, from, status }));
+      .map(({ id, at, kind, severity, title, text, from, status }) => ({ id, at, kind, severity, title, text, from, status }));
     return { generatedAt: now().getTime(), reports, incidents: openIncidents };
   }
 
@@ -775,13 +753,13 @@ export function createRelay(deps: RelayDeps) {
     return sent.length;
   };
 
-  async function notifyAdmiral(n: Notification, sessionID?: unknown): Promise<string> {
+  // `text` is the message without its options, for the feed.
+  async function notifyAdmiral(n: Notification, sessionID?: unknown, text: unknown = n.message): Promise<string> {
     const cfg = config.notify;
     if (!cfg || !deps.notifier) throw new Error("notifications are not configured");
     const critical = n.severity === "critical";
-    // The title only: the message and options stay off the feed.
     const show = (status: string) =>
-      mirror({ kind: "notification", title: n.title, fallback: "Notification", severity: n.severity, status, sessionID });
+      mirror({ kind: "notification", title: n.title, text, fallback: "Notification", severity: n.severity, status, sessionID });
     const hold = (why: string) =>
       serial(async () => {
         const s = state.load();
@@ -900,11 +878,12 @@ export function createRelay(deps: RelayDeps) {
     tools.push({
       name: "post_report",
       description:
-        "Post a short routine result to the feed, e.g. \"Media patrol complete, nothing stuck\". It is shown on a TV anyone in the house can see: no IP addresses, hostnames, secrets, presence (who is home or away) or personal details.",
+        "Post a short result for a TV screen, e.g. \"Media patrol complete, nothing stuck\". No secrets.",
       inputSchema: {
         type: "object",
         properties: {
           title: { type: "string", description: "One short line, 80 characters at most." },
+          text: { type: "string", description: "Optional detail, one line, 200 characters at most." },
           severity: { type: "string", enum: ["info", "warning"], default: "info" },
         },
         required: ["title"],
@@ -962,14 +941,14 @@ export function createRelay(deps: RelayDeps) {
         // Also after a failure: the note is written even if its checkpoint fails.
         void refreshIncidents();
       }
-      // Title: the new note's title, or for an update the alert or the slug.
-      // Never the summary, object or body.
+      // An update has no title: use the open incident's alert, or the slug.
       mirror({
         kind: "incident",
         title: update
-          ? (openIncidents.find((i) => i.name === feedText(update))?.alert ??
-            update.replace(/^(\d{4}-\d{2}-\d{2}-)+/, "").replace(IPV4_DASHED, "[ip]").replace(/-/g, " "))
+          ? (openIncidents.find((i) => i.name === update)?.alert ??
+            update.replace(/^(\d{4}-\d{2}-\d{2}-)+/, "").replace(/-/g, " "))
           : args.title,
+        text: str("summary"),
         fallback: "Incident",
         severity: status === "open" ? "warning" : "info",
         status: status ?? "updated",
@@ -997,7 +976,8 @@ export function createRelay(deps: RelayDeps) {
         "escalation",
         { source: "escalation", severity: sev },
       );
-      mirror({ kind: "escalation", title: args.alert, fallback: "Escalation received", severity: sev, sessionID });
+      const about = { title: args.alert || args.summary, text: args.summary };
+      mirror({ kind: "escalation", ...about, fallback: "Escalation received", severity: sev, sessionID });
       return `Escalated to the bridge session (${id}).`;
     }
     if (name === "notify_admiral") {
@@ -1006,7 +986,7 @@ export function createRelay(deps: RelayDeps) {
       const message =
         cleanBlock(args.message, 1500) + (options.length ? `\n\nOptions:\n${options.map((o, i) => `${i + 1}. ${o}`).join("\n")}` : "");
       const n = { title: clean(args.title, 120), message, severity: severity(args.severity, "info") };
-      return `Notification ${await notifyAdmiral(n, sessionID)}.`;
+      return `Notification ${await notifyAdmiral(n, sessionID, args.message)}.`;
     }
     if (config.incidents && name === "list_open_incidents") return (await incidents(["--open"])) || "No open incidents.";
     if (config.incidents && name === "log_incident") return logIncident(args, sessionID);
@@ -1165,7 +1145,8 @@ export function createRelay(deps: RelayDeps) {
           severity: clean(e.severity ?? "warning", 20),
         });
         // No _meta here, and the body's `session` is not trusted as a sender.
-        mirror({ kind: "escalation", title: e.alert, fallback: "Escalation received", severity: e.severity ?? "warning" });
+        const about = { title: e.alert || e.summary, text: e.summary };
+        mirror({ kind: "escalation", ...about, fallback: "Escalation received", severity: e.severity ?? "warning" });
         return Response.json({ session: id });
       }
 
