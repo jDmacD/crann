@@ -15,6 +15,9 @@
 // Other events, updatedInput and prompt blocking aren't supported. As in Claude
 // Code, a hook that crashes or times out doesn't block anything. Subagent
 // sessions only get PreToolUse.
+//
+// It also works around OpenCode's step-limit 400 (fixStepLimitRole), in every
+// session and with or without hooks.
 import { spawn } from "node:child_process"
 import { existsSync, readFileSync } from "node:fs"
 import { homedir } from "node:os"
@@ -167,6 +170,29 @@ export function resolveFiles(server) {
   return resolved
 }
 
+// On an agent's last step OpenCode appends its step-limit prompt as an assistant
+// message, which models without prefill reject with a 400:
+// https://github.com/anomalyco/opencode/issues/56250
+// Remove once the running OpenCode includes the fix.
+const STEP_LIMIT_PROMPTS = [
+  /^CRITICAL - MAXIMUM STEPS REACHED/, // up to 2.5.x
+  /^This is your last step: tools won't run\./, // from 2.6.0
+  /^This is your last step: only (\S+) will run\. Call \1 now/, // from 2.6.0, structured output
+]
+
+// Sends that prompt as a user message. Anything else is left as it is.
+export function fixStepLimitRole(messages) {
+  if (!Array.isArray(messages)) return
+  const last = messages.at(-1)
+  // The prompt is built for the request, so unlike stored history it has no id.
+  if (last?.role !== "assistant" || last.id !== undefined) return
+  if (!Array.isArray(last.content) || last.content.length !== 1) return
+  const [part] = last.content
+  if (part?.type !== "text" || typeof part.text !== "string") return
+  if (!STEP_LIMIT_PROMPTS.some((prompt) => prompt.test(part.text))) return
+  messages[messages.length - 1] = { ...last, role: "user" }
+}
+
 export function create(config) {
   return {
     id: "claude-bridge",
@@ -197,6 +223,9 @@ export function create(config) {
         if (value) await ctx.session.instructions.entry.put({ sessionID, key: `claude-hooks.${key}`, value })
         return Boolean(value)
       }
+
+      // OpenCode ignores the return value: the event is edited in place.
+      await ctx.session.hook("context", (event) => fixStepLimitRole(event?.messages))
 
       // Servers the user configured under the same name win.
       if (servers.length)
