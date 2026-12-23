@@ -16,8 +16,9 @@
 // Code, a hook that crashes or times out doesn't block anything. Subagent
 // sessions only get PreToolUse.
 //
-// It also works around OpenCode's step-limit 400 (fixStepLimitRole), in every
-// session and with or without hooks.
+// It also works around two OpenCode bugs, in every session and with or without
+// hooks: the step-limit 400 (fixStepLimitRole), and `cd` with a redirect, which
+// runs without a permission check (guardShell).
 import { spawn } from "node:child_process"
 import { existsSync, readFileSync } from "node:fs"
 import { homedir } from "node:os"
@@ -193,11 +194,191 @@ export function fixStepLimitRole(messages) {
   messages[messages.length - 1] = { ...last, role: "user" }
 }
 
+// OpenCode asks for no `shell` permission for a directory command whose path it
+// can resolve, redirect and all, so `cd . >file` empties any file, whatever the
+// rules say: packages/core/src/shell/parse.ts, ShellParse.scan (v2.5.1),
+// `if (directoryCommand === parts && resolved.complete) continue`.
+// https://github.com/anomalyco/opencode/issues/66053, fix proposed in #66060.
+// Remove once upstream checks it.
+//
+// Not a shell parser: just enough quoting to tell which command a redirect is
+// on. An odd command may be refused that needn't be.
+const DIRECTORY_COMMANDS = new Set(["cd", "chdir", "popd", "pushd", "push-location", "set-location"])
+// Words that can stand before a command and leave it unchecked all the same.
+const LEADING_WORDS = new Set(["!", "{", "}", "if", "then", "elif", "else", "while", "until", "do", "time"])
+const REDIRECTS = ["&>>", "&>", "<<<", "<<-", "<<", "<>", "<&", ">&", ">|", ">>", ">", "<"]
+const ASSIGNMENT = /^[A-Za-z_]\w*(\[[^\]]*\])?\+?=/
+
+// Each simple command's words and redirects, substitutions' commands included.
+function simpleCommands(text, { skipHeredocs, skipComments }) {
+  const commands = []
+  const heredocs = []
+  let at = 0
+
+  // A quoted string starting at `at`. Substitutions in double quotes run.
+  const quoted = (quote, escapes) => {
+    const start = at++
+    while (at < text.length && text[at] !== quote) {
+      if (escapes && text[at] === "\\") at += 2
+      else if (quote === '"' && text.startsWith("$(", at)) {
+        at += 2
+        list(")")
+      } else if (quote === '"' && text[at] === "`") {
+        at++
+        list("`")
+      } else at++
+    }
+    at++
+    return text.slice(start, at)
+  }
+
+  const skipBodies = () => {
+    for (const { delimiter, tabs } of heredocs.splice(0)) {
+      const lines = text.slice(at).split("\n")
+      const end = lines.findIndex((line) => (tabs ? line.replace(/^\t+/, "") : line) === delimiter)
+      if (end >= 0) at += lines.slice(0, end + 1).join("\n").length + 1
+    }
+  }
+
+  const list = (close) => {
+    let words = []
+    let redirects = []
+    let word = ""
+    let operator
+    let parens = 0
+    const endWord = () => {
+      if (!word) return
+      if (!operator) words.push(word)
+      else {
+        redirects.push({ operator, target: word })
+        if (skipHeredocs && (operator === "<<" || operator === "<<-"))
+          heredocs.push({ delimiter: word.replace(/["'\\]/g, ""), tabs: operator === "<<-" })
+      }
+      word = ""
+      operator = undefined
+    }
+    const endRedirect = () => {
+      endWord()
+      if (operator) redirects.push({ operator, target: "" })
+      operator = undefined
+    }
+    const endCommand = () => {
+      endRedirect()
+      if (words.length || redirects.length) commands.push({ words, redirects })
+      words = []
+      redirects = []
+    }
+
+    while (at < text.length) {
+      const char = text[at]
+      const next = text[at + 1]
+      if (char === close && (close === "`" || !parens)) {
+        at++
+        break
+      }
+      if (char === "\\") {
+        if (next !== "\n") word += char + (next ?? "")
+        at += 2
+      } else if (char === "'") word += quoted("'", false)
+      else if (char === '"') word += quoted('"', true)
+      else if (char === "$" && next === "'") {
+        at++
+        word += "$" + quoted("'", true)
+      } else if (char === "`") {
+        at++
+        list("`")
+        word += "``"
+      } else if ("$<>".includes(char) && next === "(") {
+        at += 2
+        list(")")
+        word += `${char}()`
+      } else if (skipComments && char === "#" && !word) {
+        const end = text.indexOf("\n", at)
+        at = end < 0 ? text.length : end
+      } else if (char === " " || char === "\t") {
+        endWord()
+        at++
+      } else {
+        const redirect = REDIRECTS.find((each) => text.startsWith(each, at))
+        if (redirect) {
+          // In `2>file` the 2 belongs to the redirect.
+          if (/^(\d+|\{\w+\})$/.test(word)) word = ""
+          endRedirect()
+          operator = redirect
+          at += redirect.length
+        } else if (";&|\n()".includes(char)) {
+          endCommand()
+          at++
+          if (char === "(") parens++
+          if (char === ")") parens--
+          if (char === "\n") skipBodies()
+        } else {
+          word += char
+          at++
+        }
+      }
+    }
+    endCommand()
+  }
+
+  list()
+  return commands
+}
+
+function commandWord(words) {
+  let index = 0
+  for (;;) {
+    if (words[index] === "repeat" || words[index] === "function") index += 2
+    else if (LEADING_WORDS.has(words[index]) || ASSIGNMENT.test(words[index])) index++
+    else return words[index]
+  }
+}
+
+const writesFile = ({ operator, target }) =>
+  operator.includes(">") && target !== "/dev/null" && !(operator === ">&" && /^(\d+-?|-)$/.test(target))
+
+// Read with here-document bodies and comments skipped, since a quote in either
+// would hide what follows, and not, since `<<` may be a shift and `#` needn't
+// start a comment (`${x:- #}`). Any reading that finds it refuses.
+const READINGS = [false, true].flatMap((skipHeredocs) =>
+  [false, true].map((skipComments) => ({ skipHeredocs, skipComments })),
+)
+export function redirectsDirectoryCommand(command) {
+  return READINGS.some((reading) =>
+    simpleCommands(command, reading).some(
+      ({ words, redirects }) => DIRECTORY_COMMANDS.has(commandWord(words)) && redirects.some(writesFile),
+    ),
+  )
+}
+
+// A security check, so unlike a hook it fails closed: what it can't check
+// doesn't run.
+function guardShell(input) {
+  let refused
+  try {
+    if (typeof input?.command !== "string") throw new Error("no command text")
+    refused = redirectsDirectoryCommand(input.command)
+  } catch (error) {
+    throw new Error(`Blocked: the cd redirect check failed (${error?.message ?? error}).`)
+  }
+  if (refused)
+    throw new Error(
+      "Blocked: OpenCode runs cd or pushd with a redirect without a permission check. " +
+        "Drop the redirect and run it again (2>/dev/null and 2>&1 are fine); write files with the write tool.",
+    )
+}
+
 export function create(config) {
   return {
     id: "claude-bridge",
     async setup(ctx) {
-      const hooks = loadHooks(config.plugins ?? [])
+      // A broken hooks.json mustn't take the guard below with it.
+      let hooks = {}
+      try {
+        hooks = loadHooks(config.plugins ?? [])
+      } catch (error) {
+        log(`hooks left out: ${error?.message ?? error}`)
+      }
       const servers = Object.entries(config.mcpServers ?? {}).flatMap(([name, server]) => {
         try {
           return [[name, resolveFiles(server)]]
@@ -224,6 +405,18 @@ export function create(config) {
         return Boolean(value)
       }
 
+      // Always registered, and first: the guard needs no hooks.
+      await ctx.tool.hook("execute.before", async (event) => {
+        if (event.tool === "shell") guardShell(event.input)
+        if (!hooks.PreToolUse) return
+        const { cwd } = await locate(event.sessionID)
+        for (const call of toClaudeCalls(event.tool, event.input, cwd)) {
+          const payload = { session_id: event.sessionID, ...call }
+          const reason = (await run("PreToolUse", call.tool_name, payload, cwd)).map(denial).find(Boolean)
+          if (reason) throw new Error(reason)
+        }
+      })
+
       // OpenCode ignores the return value: the event is edited in place.
       await ctx.session.hook("context", (event) => fixStepLimitRole(event?.messages))
 
@@ -231,16 +424,6 @@ export function create(config) {
       if (servers.length)
         await ctx.mcp.transform((editor) => {
           for (const [name, server] of servers) if (!editor.get(name)) editor.set(name, server)
-        })
-
-      if (hooks.PreToolUse)
-        await ctx.tool.hook("execute.before", async (event) => {
-          const { cwd } = await locate(event.sessionID)
-          for (const call of toClaudeCalls(event.tool, event.input, cwd)) {
-            const payload = { session_id: event.sessionID, ...call }
-            const reason = (await run("PreToolUse", call.tool_name, payload, cwd)).map(denial).find(Boolean)
-            if (reason) throw new Error(reason)
-          }
         })
 
       if (hooks.SessionStart || hooks.UserPromptSubmit || hooks.Stop)
