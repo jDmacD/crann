@@ -67,6 +67,10 @@
           crann.agents.mcp.github = {
             enable = true;
             tokenFile = "/run/secrets/github_mcp_token";
+            tools = [
+              "get_file_contents"
+              "pull_request_read"
+            ];
           };
           crann.agents.mcp.grafana = {
             enable = true;

@@ -20,13 +20,25 @@
       # github-mcp-server takes its token only from the environment or a flag
       # value, so a wrapper reads the file when the server starts: the token
       # stays out of the Nix store, the generated configs and the command line.
-      # TODO(unconfirmed): GITHUB_PERSONAL_ACCESS_TOKEN.
       githubServer = pkgs.writeShellScript "github-mcp-server-wrapper" ''
         set -eu
         GITHUB_PERSONAL_ACCESS_TOKEN=$(< ${lib.escapeShellArg gh.tokenFile})
         export GITHUB_PERSONAL_ACCESS_TOKEN
         exec ${lib.getExe gh.package} "$@"
       '';
+
+      # The default groups apply only while no single tools are named, so
+      # setting `tools` alone registers just those.
+      githubToolsets =
+        if gh.toolsets != null then
+          gh.toolsets
+        else
+          lib.optionals (gh.tools == [ ]) [
+            "repos"
+            "pull_requests"
+            "issues"
+            "actions"
+          ];
 
       # kubernetes-mcp-server has no flags for these, only a config file. It
       # holds no credential; the kubeconfig is passed by path in the env.
@@ -88,18 +100,36 @@
           };
 
           toolsets = lib.mkOption {
-            type = lib.types.nonEmptyListOf lib.types.str;
-            default = [
-              "repos"
-              "pull_requests"
-              "issues"
-              "actions"
-            ];
+            type = lib.types.nullOr (lib.types.nonEmptyListOf lib.types.str);
+            default = null;
             example = [
               "repos"
               "pull_requests"
             ];
-            description = "Tool groups to enable (--toolsets).";
+            description = ''
+              Tool groups to enable (--toolsets). null means `repos`,
+              `pull_requests`, `issues` and `actions`, or no --toolsets when
+              `tools` is set.
+            '';
+          };
+
+          tools = lib.mkOption {
+            type = lib.types.listOf lib.types.str;
+            default = [ ];
+            example = [
+              "get_file_contents"
+              "pull_request_read"
+            ];
+            description = ''
+              Single tools to enable (--tools). Set without `toolsets`, the
+              server registers only these; set with it, both are passed.
+            '';
+          };
+
+          lockdown = lib.mkOption {
+            type = lib.types.bool;
+            default = false;
+            description = "Pass --lockdown-mode.";
           };
         };
 
@@ -339,13 +369,19 @@
           (lib.mkIf gh.enable {
             programs.mcp.servers.github = {
               command = "${githubServer}";
-              # TODO(unconfirmed): `stdio`, --toolsets, --read-only.
               args = [
                 "stdio"
-                "--toolsets"
-                (lib.concatStringsSep "," gh.toolsets)
               ]
-              ++ lib.optional gh.readOnly "--read-only";
+              ++ lib.optionals (githubToolsets != [ ]) [
+                "--toolsets"
+                (lib.concatStringsSep "," githubToolsets)
+              ]
+              ++ lib.optionals (gh.tools != [ ]) [
+                "--tools"
+                (lib.concatStringsSep "," gh.tools)
+              ]
+              ++ lib.optional gh.readOnly "--read-only"
+              ++ lib.optional gh.lockdown "--lockdown-mode";
             };
           })
 
