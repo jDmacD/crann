@@ -83,6 +83,133 @@ test("a crashing or hanging hook doesn't block", async () => {
   await loaded.hooks["execute.before"]({ sessionID: "ses_1", tool: "shell", input: { command: "ls" } })
 })
 
+// OpenCode skips the permission check for these (anomalyco/opencode#66053):
+// packages/core/src/shell/parse.ts, ShellParse.scan. Remove once upstream
+// checks it.
+const redirected = [
+  "cd . >x",
+  "cd .>x",
+  "cd . >> x",
+  "cd . >| x",
+  "cd . &> x",
+  "cd . &>> x",
+  "cd . >& x",
+  "cd . 1>x",
+  "cd . {fd}>x",
+  "cd . <>x",
+  "cd missing 2>x",
+  ">x cd .",
+  "2>x cd missing",
+  "cd >x .",
+  "FOO=1 cd . >x",
+  "! cd . >x",
+  "cd . 2>\\dev\\null",
+  "pushd . >x",
+  "popd >x",
+  "chdir . >x",
+  "push-location . >x",
+  "set-location . >x",
+  "cd . >x && ls",
+  "ls; cd . >x",
+  "ls || cd . >x",
+  "ls | cd . >x",
+  "true & cd . >x",
+  "ls\ncd . >x",
+  "(cd . >x)",
+  "{ cd . >x; }",
+  "echo $(cd . >x)",
+  'echo "$(cd . >x)"',
+  "echo `cd . >x`",
+  "if true; then cd . >x; fi",
+  "for a in 1; do cd . >x; done",
+  "case a in a) cd . >x;; esac",
+  "f() { cd . >x; }; f",
+  "function f { cd . >x }",
+  "repeat 2 cd . >x",
+  'cd "a;b" >x',
+  "cd 'a b' >x",
+  "cd $HOME >x",
+  "cd . \\\n>x",
+  "c\\\nd . >x",
+  "cd . <<EOF >x\nEOF",
+  "# don't\ncd . >x",
+  "cat <<EOF\ndon't\nEOF\ncd . >x",
+  "(( a << 2 ))\ncd . >x",
+  "echo ${x:- #}; cd . >x",
+  "echo $((#a)); cd . >x",
+]
+
+// No redirect of their own on a directory command, or one that writes nothing,
+// or a group's, which OpenCode does check.
+const untouched = [
+  "cd x",
+  "cd x 2>/dev/null",
+  "cd x >/dev/null 2>&1",
+  "cd x &>/dev/null",
+  "cd x >&2",
+  "cd x <input",
+  "cd x # back again",
+  "cd dir && make 2>&1 | tee log",
+  "cd dir && ls >out",
+  "cd dir; cat a >b",
+  "cd dir\necho hi >f",
+  "cd dir | cat >f",
+  "(cd dir && make) >log",
+  "{ cd .; } >x",
+  "echo 'cd . >x'",
+  'git commit -m "cd . >x"',
+  "grep cd notes >out",
+  'cd "$(git rev-parse --show-toplevel 2>/dev/null)" && ls',
+  "cat <<EOF >f\ntext\nEOF",
+]
+
+test("a redirect on a directory command is refused, without hooks and in subagents", async () => {
+  const { hooks } = await load({}, { parentID: "ses_0" })
+  const call = (command) => hooks["execute.before"]({ sessionID: "ses_1", tool: "shell", input: { command } })
+  for (const command of redirected) await assert.rejects(call(command), /Drop the redirect/, command)
+  for (const command of untouched) await assert.doesNotReject(call(command), command)
+})
+
+test("the redirect guard fails closed", async () => {
+  const { hooks } = await load({})
+  await assert.rejects(hooks["execute.before"]({ sessionID: "ses_1", tool: "shell", input: {} }), /check failed/)
+})
+
+test("a here-document line that reads as cd with a redirect is refused on purpose", async () => {
+  // It is only text to the shell, but skipping bodies alone could be fooled.
+  const { hooks } = await load({})
+  const input = { command: "cat <<EOF >f\ncd . >x\nEOF" }
+  await assert.rejects(hooks["execute.before"]({ sessionID: "ses_1", tool: "shell", input }), /Drop the redirect/)
+})
+
+test("a hooks.json that won't load refuses the guarded tools and keeps the rest", async () => {
+  const unparsable = claudePlugin({})
+  writeFileSync(join(unparsable, "hooks/hooks.json"), "{")
+  const notAList = claudePlugin({ PreToolUse: {} })
+  const badMatcher = claudePlugin({ PreToolUse: [{ matcher: "(", hooks: [command("true")] }] })
+  const good = claudePlugin({
+    PreToolUse: [{ matcher: "Read", hooks: [command(deny)] }],
+    SessionStart: [{ hooks: [command("echo hi")] }],
+  })
+  const server = { type: "local", command: ["x"] }
+  for (const bad of [unparsable, notAList, badMatcher]) {
+    const { hooks, entries, mcp, prompt } = await load({ plugins: [bad, good], mcpServers: { other: server } })
+    const call = (tool, input = {}) => hooks["execute.before"]({ sessionID: "ses_1", tool, input })
+    for (const tool of ["shell", "edit", "write", "patch", "apply_patch"])
+      await assert.rejects(
+        call(tool, { command: "ls" }),
+        (error) => error.message.includes(join(bad, "hooks/hooks.json")) && /outside OpenCode/.test(error.message),
+        tool,
+      )
+    await call("glob")
+    await call("grep")
+    await assert.rejects(call("read", { path: "/x" }), /^Error: no$/)
+    await prompt("msg_A")
+    assert.equal(entries["claude-hooks.session-start"], "hi")
+    assert.deepEqual(mcp.other, server)
+  }
+})
+
 test("SessionStart runs once, UserPromptSubmit every time", async () => {
   const plugins = [
     claudePlugin({
