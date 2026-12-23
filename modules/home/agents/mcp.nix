@@ -15,6 +15,30 @@
       z = cfg.mcp.zlib;
       g = cfg.mcp.grafana;
       k = cfg.mcp.kubernetes;
+      gh = cfg.mcp.github;
+
+      # github-mcp-server takes its token only from the environment or a flag
+      # value, so a wrapper reads the file when the server starts: the token
+      # stays out of the Nix store, the generated configs and the command line.
+      githubServer = pkgs.writeShellScript "github-mcp-server-wrapper" ''
+        set -eu
+        GITHUB_PERSONAL_ACCESS_TOKEN=$(< ${lib.escapeShellArg gh.tokenFile})
+        export GITHUB_PERSONAL_ACCESS_TOKEN
+        exec ${lib.getExe gh.package} "$@"
+      '';
+
+      # The default groups apply only while no single tools are named, so
+      # setting `tools` alone registers just those.
+      githubToolsets =
+        if gh.toolsets != null then
+          gh.toolsets
+        else
+          lib.optionals (gh.tools == [ ]) [
+            "repos"
+            "pull_requests"
+            "issues"
+            "actions"
+          ];
 
       # kubernetes-mcp-server has no flags for these, only a config file. It
       # holds no credential; the kubeconfig is passed by path in the env.
@@ -49,6 +73,66 @@
       ];
 
       options.crann.agents.mcp = {
+        github = {
+          enable = lib.mkEnableOption "the official GitHub MCP server (github/github-mcp-server) as `github`";
+
+          package = lib.mkPackageOption pkgs "github-mcp-server" { };
+
+          tokenFile = lib.mkOption {
+            type = lib.types.str;
+            example = "/run/user/1000/secrets/github_mcp_token";
+            description = ''
+              Path to a file holding a GitHub token, preferably a fine-grained
+              one limited to the repositories the agents work on. A wrapper
+              reads it when the server starts, so it never enters the Nix
+              store or the command line. Secret-manager agnostic.
+            '';
+          };
+
+          readOnly = lib.mkOption {
+            type = lib.types.bool;
+            default = true;
+            description = ''
+              Pass --read-only so the server only registers read tools. This
+              limits the tools, not the token: its permissions are the real
+              boundary.
+            '';
+          };
+
+          toolsets = lib.mkOption {
+            type = lib.types.nullOr (lib.types.nonEmptyListOf lib.types.str);
+            default = null;
+            example = [
+              "repos"
+              "pull_requests"
+            ];
+            description = ''
+              Tool groups to enable (--toolsets). null means `repos`,
+              `pull_requests`, `issues` and `actions`, or no --toolsets when
+              `tools` is set.
+            '';
+          };
+
+          tools = lib.mkOption {
+            type = lib.types.listOf lib.types.str;
+            default = [ ];
+            example = [
+              "get_file_contents"
+              "pull_request_read"
+            ];
+            description = ''
+              Single tools to enable (--tools). Set without `toolsets`, the
+              server registers only these; set with it, both are passed.
+            '';
+          };
+
+          lockdown = lib.mkOption {
+            type = lib.types.bool;
+            default = false;
+            description = "Pass --lockdown-mode.";
+          };
+        };
+
         grafana = {
           enable = lib.mkEnableOption "the official Grafana MCP server (grafana/mcp-grafana)";
 
@@ -278,7 +362,28 @@
 
       config = lib.mkIf cfg.enable (
         lib.mkMerge [
-          (lib.mkIf (g.enable || ha.enable || z.enable || k.enable) { programs.mcp.enable = true; })
+          (lib.mkIf (gh.enable || g.enable || ha.enable || z.enable || k.enable) {
+            programs.mcp.enable = true;
+          })
+
+          (lib.mkIf gh.enable {
+            programs.mcp.servers.github = {
+              command = "${githubServer}";
+              args = [
+                "stdio"
+              ]
+              ++ lib.optionals (githubToolsets != [ ]) [
+                "--toolsets"
+                (lib.concatStringsSep "," githubToolsets)
+              ]
+              ++ lib.optionals (gh.tools != [ ]) [
+                "--tools"
+                (lib.concatStringsSep "," gh.tools)
+              ]
+              ++ lib.optional gh.readOnly "--read-only"
+              ++ lib.optional gh.lockdown "--lockdown-mode";
+            };
+          })
 
           (lib.mkIf k.enable {
             programs.mcp.servers.kubernetes = {
