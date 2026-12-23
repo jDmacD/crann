@@ -553,7 +553,7 @@ describe("feed", () => {
     }
   }
 
-  function setup(opts: { max?: number; at?: string; failing?: boolean; dir?: string } = {}) {
+  function setup(opts: { max?: number; at?: string; failing?: boolean; dir?: string; bridgeAgent?: string | null } = {}) {
     const dir = opts.dir ?? mkdtempSync(join(tmpdir(), "relay-feed-"));
     const file = join(dir, "state.json");
     const oc = new Sessions();
@@ -565,6 +565,7 @@ describe("feed", () => {
     const r = createRelay({
       config: {
         ...config(file),
+        bridge: { ...config(file).bridge, agent: opts.bridgeAgent === undefined ? "captain" : opts.bridgeAgent },
         reports: { tokenFile: "/unused", max: opts.max },
         incidents: { command: ["incidents"] },
         notify: {
@@ -707,13 +708,42 @@ describe("feed", () => {
       "media",
       "captain",
       "patrol media",
-      "unknown",
+      "captain",
       "unknown",
       "unknown",
       "watch",
     ]);
     // watch (then cached), sub, patrol, direct, gone; the bridge needs none
     expect(oc.lookups).toBe(5);
+  });
+
+  test("the bridge agent's label comes after parentID and watch metadata", async () => {
+    const { call, feed, oc } = setup();
+    oc.details = {
+      ses_child: { agent: "engineering", parentID: "ses_direct" },
+      ses_watch: { agent: "captain", metadata: { starship: "watch", group: "grafana/x" } },
+      ses_other: { agent: "build", metadata: {} },
+    };
+    for (const id of ["ses_child", "ses_watch", "ses_other"]) await call("post_report", { title: "t" }, id);
+    expect((await feed()).reports.map((e: any) => e.from)).toEqual(["engineering", "watch", "unknown"]);
+  });
+
+  test("unknown is not cached, so a session that changes agent is relabelled", async () => {
+    const { call, feed, oc } = setup();
+    oc.details = { ses_direct: { agent: "build", metadata: {} } };
+    await call("post_report", { title: "a" }, "ses_direct");
+    oc.details.ses_direct = { agent: "captain", metadata: {} };
+    await call("post_report", { title: "b" }, "ses_direct");
+    await call("post_report", { title: "c" }, "ses_direct");
+    expect((await feed()).reports.map((e: any) => e.from)).toEqual(["unknown", "captain", "captain"]);
+    expect(oc.lookups).toBe(2);
+  });
+
+  test("with no bridge agent configured, a session without one stays unknown", async () => {
+    const { call, feed, oc } = setup({ bridgeAgent: null });
+    oc.details = { ses_direct: { metadata: {} } };
+    await call("post_report", { title: "a" }, "ses_direct");
+    expect((await feed()).reports[0].from).toBe("unknown");
   });
 
   test("a hung lookup doesn't delay the action", async () => {

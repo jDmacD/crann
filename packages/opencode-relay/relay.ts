@@ -651,8 +651,13 @@ export function createRelay(deps: RelayDeps) {
       let from = "unknown";
       if (s.parentID) from = feedLine(s.agent, 40) || "unknown";
       else if (s.metadata?.starship === "watch") from = group.startsWith("patrol/") ? patrolName(group) : "watch";
-      if (senders.size >= 500) senders.clear();
-      senders.set(sessionID, from);
+      // A session on the bridge's agent that the Admiral prompts directly.
+      else if (config.bridge.agent && s.agent === config.bridge.agent) from = "captain";
+      // "unknown" is looked up again next time: the session's agent can change.
+      if (from !== "unknown") {
+        if (senders.size >= 500) senders.clear();
+        senders.set(sessionID, from);
+      }
       return from;
     } catch (err) {
       log(`sender lookup failed: ${(err as Error).message}`);
@@ -878,11 +883,12 @@ export function createRelay(deps: RelayDeps) {
     tools.push({
       name: "post_report",
       description:
-        "Post a short result for a TV screen, written like a Star Trek TNG duty officer's log: calm, brief, professional. " +
-        "title: the plain fact, naming the real service or device, e.g. \"Media patrol complete: queues clear\". " +
-        "text: one sentence in voice with the real numbers, e.g. \"All 6 download queues are moving and Jellyfin answers hails. No action required.\" " +
-        "At most one Trek flourish per entry. Never rename real things or invent events, and never let the theme hide a problem: state faults plainly first. " +
-        "No character names, no stardates (the screen adds those), no secrets.",
+        "Post a short result to a TV screen. " +
+        "title: the plain fact, with the real service or device name, e.g. \"Media patrol complete: queues clear\". " +
+        "text: one or two sentences a Star Trek TNG duty officer would say aloud, not a status list, with the two or three facts that matter. " +
+        "All well, add exactly one light flourish: \"All seven nodes are standing their watch, and the database backup is 20 hours old.\" " +
+        "A fault, state it plainly first and soften nothing: \"Sonarr cannot import two episodes: its root folder is full. I recommend clearing space.\" " +
+        "Never rename real things or invent events. No character names, stardates (the screen adds those) or secrets.",
       inputSchema: {
         type: "object",
         properties: {
