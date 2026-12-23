@@ -1,11 +1,13 @@
 # Flake checks beyond treefmt. Building secret-guard runs its allow/deny table
-# (packages/secret-guard/test_secret_guard.py), and building opencode-relay
-# runs its bun tests, so `nix flake check` and CI catch a regression.
+# (packages/secret-guard/test_secret_guard.py), building opencode-relay runs
+# its bun tests, and building vault-search runs its unit tests, so
+# `nix flake check` and CI catch a regression.
 {
   perSystem =
     { self', ... }:
     {
       checks.secret-guard = self'.packages.secret-guard;
       checks.opencode-relay = self'.packages.opencode-relay;
+      checks.vault-search = self'.packages.vault-search;
     };
 }
