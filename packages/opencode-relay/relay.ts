@@ -17,11 +17,15 @@
 //                       `log_incident` (an external command, e.g. a vault
 //                       incident script).
 // - GET  /healthz       Liveness, no auth.
+// - GET  /reports       With `reports` configured: a read-only feed of short
+//                       entries and open incidents for a TV screen.
+//                       Has its own bearer token, good for nothing else. Adds
+//                       the `post_report` MCP tool.
 //
 // Every POST needs the bearer token. Event text is untrusted: it is cleaned
 // (control and bidi characters, length) and delivered as synthetic input, not
 // as the user's prompt.
-import { timingSafeEqual } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import { readFileSync, writeFileSync, renameSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -66,6 +70,13 @@ export interface Config {
   incidents?: IncidentsConfig | null;
   // Hours after its last activity before a relay-created session is archived.
   retention?: { watchHours: number; patrolHours: number } | null;
+  reports?: ReportsConfig | null;
+}
+
+// The read-only feed (GET /reports). tokenFile must hold a token of its own.
+export interface ReportsConfig {
+  tokenFile: string;
+  max?: number; // entries kept, default 30
 }
 
 // An incident-log command (argv, no shell). The relay appends:
@@ -97,6 +108,11 @@ export function loadConfig(path: string): Config {
   if (!c.stateFile) throw new Error("config: stateFile is required");
   if (!c.tokenFile && !isLoopback(c.listen.host)) {
     throw new Error(`config: tokenFile is required when listening on ${c.listen.host}`);
+  }
+  if (c.reports) {
+    if (!c.reports.tokenFile) throw new Error("config: reports.tokenFile is required");
+    // Without the main token, the reports token holder could POST anything.
+    if (!c.tokenFile) throw new Error("config: tokenFile is required with reports");
   }
   return c;
 }
@@ -135,6 +151,49 @@ const attr = (v: unknown) => clean(v, 100).replace(/["<>]/g, "'");
 
 // Content inside the wrapper must not be able to close it.
 const fence = (s: string) => s.replace(/<\/?(event|alert)\b/gi, (m) => m.replace("<", "‹"));
+
+// ---------- the feed ----------
+
+// The feed is shown on a TV: one line per field, cut to fit.
+const FEED_TITLE = 80;
+const FEED_TEXT = 200;
+
+// clean(), but the ellipsis counts towards max.
+export function feedLine(value: unknown, max = FEED_TITLE): string {
+  const s = clean(value, max);
+  return s.length > max ? `${s.slice(0, max - 1)}…` : s;
+}
+
+export type ReportKind = "report" | "escalation" | "notification" | "incident" | "patrol";
+
+export interface Report {
+  id: string;
+  at: number; // epoch ms
+  kind: ReportKind;
+  severity: "info" | "warning";
+  title: string;
+  text?: string;
+  from: string;
+  status?: string;
+}
+
+export interface OpenIncident {
+  name: string;
+  alert: string;
+  openedOn: string; // YYYY-MM-DD, from the note's name
+}
+
+// The open-incident command's output: name, alert, object, tab-separated.
+export function parseOpenIncidents(stdout: string): OpenIncident[] {
+  const out: OpenIncident[] = [];
+  for (const line of stdout.split("\n")) {
+    const fields = line.split("\t");
+    const date = fields[0]?.match(/^(\d{4}-\d{2}-\d{2})-[a-z0-9-]+$/)?.[1];
+    if (fields.length !== 3 || !date) continue;
+    out.push({ name: feedLine(fields[0]), alert: feedLine(fields[1]), openedOn: date });
+  }
+  return out;
+}
 
 // ---------- Grafana ----------
 
@@ -214,6 +273,7 @@ export interface EscalationPayload {
   evidence?: string;
   severity?: string;
   session?: string;
+  alert?: string; // the feed entry's title
 }
 
 export function formatEscalation(e: EscalationPayload): string {
@@ -236,6 +296,7 @@ export interface State {
   bridge?: string;
   groups: Record<string, { session: string; updated: string }>;
   held?: HeldNotification[];
+  reports?: Report[];
 }
 
 export class StateStore {
@@ -244,7 +305,12 @@ export class StateStore {
   load(): State {
     try {
       const s = JSON.parse(readFileSync(this.path, "utf8")) as State;
-      return { bridge: s.bridge, groups: s.groups ?? {}, held: s.held ?? [] };
+      return {
+        bridge: s.bridge,
+        groups: s.groups ?? {},
+        held: s.held ?? [],
+        ...(Array.isArray(s.reports) ? { reports: s.reports } : {}),
+      };
     } catch {
       return { groups: {}, held: [] };
     }
@@ -275,7 +341,15 @@ export interface SessionInfo {
   updated: number;
 }
 
+// What the feed needs to name a sender.
+export interface SessionDetail {
+  agent?: string;
+  parentID?: string;
+  metadata?: Record<string, string>;
+}
+
 export interface Opencode {
+  getSession?(id: string, signal?: AbortSignal): Promise<SessionDetail>;
   listSessions?(): Promise<SessionInfo[]>;
   archiveSession?(id: string): Promise<void>;
   sessionExists(id: string): Promise<boolean>;
@@ -288,10 +362,11 @@ export function opencodeClient(url: string, auth: string | null, fetchImpl: type
   const headers: Record<string, string> = { "content-type": "application/json" };
   if (auth) headers.authorization = `Basic ${Buffer.from(auth).toString("base64")}`;
 
-  async function call(method: string, path: string, body?: unknown): Promise<any> {
+  async function call(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<any> {
     const res = await fetchImpl(`${base}${path}`, {
       method,
       headers,
+      signal,
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     const text = await res.text();
@@ -300,6 +375,11 @@ export function opencodeClient(url: string, auth: string | null, fetchImpl: type
   }
 
   return {
+    async getSession(id, signal) {
+      const r = await call("GET", `/api/session/${encodeURIComponent(id)}`, undefined, signal);
+      const s = r?.data ?? {};
+      return { agent: s.agent, parentID: s.parentID, metadata: s.metadata ?? {} };
+    },
     async listSessions() {
       const out: SessionInfo[] = [];
       let cursor: string | undefined;
@@ -437,10 +517,12 @@ export interface RelayDeps {
   opencode: Opencode;
   state: StateStore;
   token: Buffer | null;
+  reportsToken?: Buffer | null;
   notifier?: Notifier | null;
   runner?: Runner;
   log?: (msg: string) => void;
   now?: () => Date;
+  lookupTimeoutMs?: number;
 }
 
 export function authorised(req: Request, token: Buffer | null): boolean {
@@ -452,8 +534,19 @@ export function authorised(req: Request, token: Buffer | null): boolean {
 
 const keyPart = (s: string) => clean(s, 200);
 
+const SESSION_ID = /^ses_[A-Za-z0-9]{1,60}$/;
+
+// "patrol/<name>-<UTC stamp>" (the key the patrol timers send) → "patrol <name>".
+const patrolName = (group: string) =>
+  feedLine(`patrol ${group.slice("patrol/".length).replace(/-\d{8}T\d{4,6}Z?$/, "")}`, 40);
+
 export function createRelay(deps: RelayDeps) {
   const { config, opencode, state } = deps;
+  const reportsToken = config.reports ? (deps.reportsToken ?? null) : null;
+  if (config.reports) {
+    if (!deps.token || !reportsToken) throw new Error("reports need the main token and a reports token");
+    if (reportsToken.equals(deps.token)) throw new Error("the reports token must differ from the main token");
+  }
   const log = deps.log ?? ((m: string) => console.error(`opencode-relay: ${m}`));
   const now = deps.now ?? (() => new Date());
   // Serialise session lookups so two webhooks for one group can't both
@@ -531,6 +624,126 @@ export function createRelay(deps: RelayDeps) {
     });
   }
 
+  // ----- the feed -----
+
+  const maxReports = config.reports?.max ?? 30;
+  const senders = new Map<string, string>();
+
+  // A label for the TV, not authentication: any holder of the main token can
+  // claim any session in _meta.
+  async function sender(sessionID: unknown): Promise<string> {
+    if (typeof sessionID !== "string" || !SESSION_ID.test(sessionID)) return "unknown";
+    if (state.load().bridge === sessionID) return "captain";
+    const cached = senders.get(sessionID);
+    if (cached) return cached;
+    if (!opencode.getSession) return "unknown";
+    const abort = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          abort.abort();
+          reject(new Error("timed out"));
+        }, deps.lookupTimeoutMs ?? 2000);
+      });
+      const s = await Promise.race([opencode.getSession(sessionID, abort.signal), timeout]);
+      const group = s.metadata?.group ?? "";
+      let from = "unknown";
+      if (s.parentID) from = feedLine(s.agent, 40) || "unknown";
+      else if (s.metadata?.starship === "watch") from = group.startsWith("patrol/") ? patrolName(group) : "watch";
+      if (senders.size >= 500) senders.clear();
+      senders.set(sessionID, from);
+      return from;
+    } catch (err) {
+      log(`sender lookup failed: ${(err as Error).message}`);
+      return "unknown";
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  interface Entry {
+    kind: ReportKind;
+    title: unknown;
+    fallback: string;
+    text?: unknown;
+    severity?: unknown;
+    status?: string;
+    sessionID?: unknown;
+    from?: string; // set by the relay only
+  }
+
+  // Entries are written in order, off the caller's path. Nothing that already
+  // runs inside serial() may await this: it takes serial() itself.
+  let recording: Promise<unknown> = Promise.resolve();
+  function record(e: Entry): Promise<void> {
+    const at = now().getTime();
+    const p = recording.then(async () => {
+      const text = feedLine(e.text, FEED_TEXT);
+      const report: Report = {
+        id: randomUUID(),
+        at,
+        kind: e.kind,
+        // Never critical: the feed doesn't raise alarms.
+        severity: e.severity === "warning" || e.severity === "critical" ? "warning" : "info",
+        title: feedLine(e.title) || e.fallback,
+        ...(text ? { text } : {}),
+        from: e.from ?? (await sender(e.sessionID)),
+        ...(e.status ? { status: e.status } : {}),
+      };
+      await serial(async () => {
+        const s = state.load();
+        s.reports = [...(s.reports ?? []), report].slice(-maxReports);
+        state.save(s);
+      });
+    });
+    recording = p.catch(() => undefined);
+    return p;
+  }
+
+  // For the hooks: never awaited, never fails the action it mirrors.
+  function mirror(e: Entry) {
+    if (!config.reports) return;
+    record(e).catch((err) => log(`report not recorded: ${(err as Error).message}`));
+  }
+
+  async function postReport(args: Record<string, unknown>, sessionID: unknown): Promise<string> {
+    const title = typeof args.title === "string" ? feedLine(args.title) : "";
+    if (!title) throw new Error("title is required");
+    const level = args.severity ?? "info";
+    if (level !== "info" && level !== "warning") throw new Error("severity must be info or warning");
+    const text = typeof args.text === "string" ? args.text : undefined;
+    await record({ kind: "report", title, text, fallback: "Report", severity: level, sessionID });
+    return "Posted to the feed.";
+  }
+
+  // Open incidents are cached: the command is never run for a feed request.
+  let openIncidents: OpenIncident[] = [];
+  let refreshing: Promise<unknown> = Promise.resolve();
+  function refreshIncidents(): Promise<void> {
+    const cfg = config.incidents;
+    if (!config.reports || !cfg) return Promise.resolve();
+    const p = refreshing.then(async () => {
+      try {
+        const r = await runner([...cfg.command, "--open"], (cfg.timeoutSeconds ?? 180) * 1000);
+        if (r.code !== 0) throw new Error(`exited ${r.code}`);
+        openIncidents = parseOpenIncidents(r.stdout);
+      } catch (err) {
+        log(`incident refresh failed, keeping the last list: ${(err as Error).message}`);
+      }
+    });
+    refreshing = p;
+    return p;
+  }
+
+  function feed() {
+    // Fields are picked one by one, whatever the state file holds.
+    const reports = (state.load().reports ?? [])
+      .slice(-maxReports)
+      .map(({ id, at, kind, severity, title, text, from, status }) => ({ id, at, kind, severity, title, text, from, status }));
+    return { generatedAt: now().getTime(), reports, incidents: openIncidents };
+  }
+
   // ----- notifications to the Admiral -----
 
   const sent: number[] = [];
@@ -540,16 +753,20 @@ export function createRelay(deps: RelayDeps) {
     return sent.length;
   };
 
-  async function notifyAdmiral(n: Notification): Promise<string> {
+  // `text` is the message without its options, for the feed.
+  async function notifyAdmiral(n: Notification, sessionID?: unknown, text: unknown = n.message): Promise<string> {
     const cfg = config.notify;
     if (!cfg || !deps.notifier) throw new Error("notifications are not configured");
     const critical = n.severity === "critical";
+    const show = (status: string) =>
+      mirror({ kind: "notification", title: n.title, text, fallback: "Notification", severity: n.severity, status, sessionID });
     const hold = (why: string) =>
       serial(async () => {
         const s = state.load();
         s.held = [...(s.held ?? []), { ...n, at: now().toISOString() }].slice(-50);
         state.save(s);
         log(`held notification (${why}): ${n.title}`);
+        show("held");
         return `held (${why}); it will be sent in a digest`;
       });
     if (!critical && isQuiet(now(), cfg)) return hold(`quiet hours until ${cfg.quietEnd} ${cfg.timeZone}`);
@@ -557,6 +774,7 @@ export function createRelay(deps: RelayDeps) {
     await deps.notifier.send(n);
     sent.push(now().getTime());
     log(`sent notification: ${n.title}`);
+    show("sent");
     return "sent";
   }
 
@@ -656,6 +874,27 @@ export function createRelay(deps: RelayDeps) {
       } as any,
     );
   }
+  if (config.reports) {
+    tools.push({
+      name: "post_report",
+      description:
+        "Post a short result for a TV screen, written like a Star Trek TNG duty officer's log: calm, brief, professional. " +
+        "title: the plain fact, naming the real service or device, e.g. \"Media patrol complete: queues clear\". " +
+        "text: one sentence in voice with the real numbers, e.g. \"All 6 download queues are moving and Jellyfin answers hails. No action required.\" " +
+        "At most one Trek flourish per entry. Never rename real things or invent events, and never let the theme hide a problem: state faults plainly first. " +
+        "No character names, no stardates (the screen adds those), no secrets.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          title: { type: "string", description: "One short line, 80 characters at most." },
+          text: { type: "string", description: "Optional detail, one line, 200 characters at most." },
+          severity: { type: "string", enum: ["info", "warning"], default: "info" },
+        },
+        required: ["title"],
+        additionalProperties: false,
+      },
+    } as any);
+  }
 
   const severity = (v: unknown, dflt: string) => (severities.includes(String(v)) ? String(v) : dflt);
   const runner = deps.runner ?? runCommand;
@@ -668,7 +907,7 @@ export function createRelay(deps: RelayDeps) {
     return out;
   }
 
-  async function logIncident(args: Record<string, unknown>): Promise<string> {
+  async function logIncident(args: Record<string, unknown>, sessionID?: unknown): Promise<string> {
     const str = (k: string, max = 300) => (typeof args[k] === "string" && args[k] ? clean(args[k], max) : undefined);
     const status = args.status === undefined ? undefined : statuses.includes(String(args.status)) ? String(args.status) : null;
     if (status === null) throw new Error(`status must be one of ${statuses.join(", ")}`);
@@ -699,13 +938,34 @@ export function createRelay(deps: RelayDeps) {
         argv.push("--body-file", file);
       }
       await incidents([...argv, "--dry-run"]);
-      return await incidents(argv);
+      let out: string;
+      try {
+        out = await incidents(argv);
+      } finally {
+        // Also after a failure: the note is written even if its checkpoint fails.
+        void refreshIncidents();
+      }
+      // An update has no title: use the open incident's alert, or the slug.
+      mirror({
+        kind: "incident",
+        title: update
+          ? (openIncidents.find((i) => i.name === update)?.alert ??
+            update.replace(/^(\d{4}-\d{2}-\d{2}-)+/, "").replace(/-/g, " "))
+          : args.title,
+        text: str("summary"),
+        fallback: "Incident",
+        severity: status === "open" ? "warning" : "info",
+        status: status ?? "updated",
+        sessionID,
+      });
+      return out;
     } finally {
       if (dir) rmSync(dir, { recursive: true, force: true });
     }
   }
 
-  async function callTool(name: string, args: Record<string, unknown>): Promise<string> {
+  // sessionID comes from the request's _meta, never from the arguments.
+  async function callTool(name: string, args: Record<string, unknown>, sessionID?: unknown): Promise<string> {
     if (name === "escalate") {
       if (!args.summary) throw new Error("summary is required");
       const summary = args.alert ? `[${clean(args.alert, 80)}] ${args.summary}` : String(args.summary);
@@ -720,6 +980,8 @@ export function createRelay(deps: RelayDeps) {
         "escalation",
         { source: "escalation", severity: sev },
       );
+      const about = { title: args.alert || args.summary, text: args.summary };
+      mirror({ kind: "escalation", ...about, fallback: "Escalation received", severity: sev, sessionID });
       return `Escalated to the bridge session (${id}).`;
     }
     if (name === "notify_admiral") {
@@ -727,10 +989,12 @@ export function createRelay(deps: RelayDeps) {
       const options = Array.isArray(args.options) ? args.options.slice(0, 3).map((o) => clean(o, 200)) : [];
       const message =
         cleanBlock(args.message, 1500) + (options.length ? `\n\nOptions:\n${options.map((o, i) => `${i + 1}. ${o}`).join("\n")}` : "");
-      return `Notification ${await notifyAdmiral({ title: clean(args.title, 120), message, severity: severity(args.severity, "info") })}.`;
+      const n = { title: clean(args.title, 120), message, severity: severity(args.severity, "info") };
+      return `Notification ${await notifyAdmiral(n, sessionID, args.message)}.`;
     }
     if (config.incidents && name === "list_open_incidents") return (await incidents(["--open"])) || "No open incidents.";
-    if (config.incidents && name === "log_incident") return logIncident(args);
+    if (config.incidents && name === "log_incident") return logIncident(args, sessionID);
+    if (config.reports && name === "post_report") return postReport(args, sessionID);
     throw new Error(`unknown tool ${name}`);
   }
 
@@ -758,7 +1022,8 @@ export function createRelay(deps: RelayDeps) {
       case "tools/call": {
         const name = String(msg.params?.name ?? "");
         try {
-          const text = await callTool(name, (msg.params?.arguments ?? {}) as Record<string, unknown>);
+          const args = (msg.params?.arguments ?? {}) as Record<string, unknown>;
+          const text = await callTool(name, args, msg.params?._meta?.["ai.opencode/sessionID"]);
           return reply({ content: [{ type: "text", text }] });
         } catch (err) {
           log(`tool ${name} failed: ${(err as Error).message}`);
@@ -821,6 +1086,11 @@ export function createRelay(deps: RelayDeps) {
   async function handle(req: Request): Promise<Response> {
     const url = new URL(req.url);
     if (req.method === "GET" && url.pathname === "/healthz") return new Response("ok");
+    // Its own token, and only here; the main token is refused.
+    if (reportsToken && req.method === "GET" && url.pathname === "/reports") {
+      if (!authorised(req, reportsToken)) return new Response("forbidden", { status: 403 });
+      return Response.json(feed(), { headers: { "cache-control": "no-store" } });
+    }
     if (req.method !== "POST") return new Response("method not allowed", { status: 405 });
     if (!authorised(req, deps.token)) return new Response("forbidden", { status: 403 });
     if (url.pathname === "/mcp") return handleMcp(req);
@@ -858,6 +1128,15 @@ export function createRelay(deps: RelayDeps) {
           { source, severity: clean(e.severity ?? "info", 20) },
           false,
         );
+        if (source === "patrol") {
+          mirror({
+            kind: "patrol",
+            title: e.title,
+            fallback: "Patrol",
+            status: "started",
+            from: patrolName(`patrol/${key}`),
+          });
+        }
         return Response.json({ session: id });
       }
 
@@ -869,6 +1148,9 @@ export function createRelay(deps: RelayDeps) {
           source: "escalation",
           severity: clean(e.severity ?? "warning", 20),
         });
+        // No _meta here, and the body's `session` is not trusted as a sender.
+        const about = { title: e.alert || e.summary, text: e.summary };
+        mirror({ kind: "escalation", ...about, fallback: "Escalation received", severity: e.severity ?? "warning" });
         return Response.json({ session: id });
       }
 
@@ -880,5 +1162,8 @@ export function createRelay(deps: RelayDeps) {
     }
   }
 
-  return Object.assign(handle, { flushHeld, notifyAdmiral, cull });
+  // Resolves once every entry queued so far is written (used by the tests).
+  const reportsSettled = () => Promise.all([recording, refreshing]).then(() => undefined);
+
+  return Object.assign(handle, { flushHeld, notifyAdmiral, cull, refreshIncidents, reportsSettled });
 }
