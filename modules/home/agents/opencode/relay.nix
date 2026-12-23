@@ -13,6 +13,9 @@
 # (push through Home Assistant, with quiet hours and a rate limit) and, with
 # relay.incidents.command, `list_open_incidents` and `log_incident`.
 #
+# With relay.reports.tokenFile it also serves GET /reports, a read-only feed
+# for a TV, under that token alone, and adds `post_report`.
+#
 # A watch session's permissions start from "deny everything", then allow
 # skills and the MCP tools in watch.allowTools (`<server>_<tool>` names); a
 # denied tool is removed from the session's tool catalog. Code Mode stays
@@ -138,6 +141,7 @@
               "bridge_list_open_incidents"
               "bridge_log_incident"
             ]
+            ++ lib.optional (cfg.mcp.enable && cfg.reports.tokenFile != null) "bridge_post_report"
           )
       ++ cfg.watch.extraPermissions;
 
@@ -162,6 +166,7 @@
 
       configFile = pkgs.writeText "opencode-relay.json" (
         builtins.toJSON {
+          reports = if cfg.reports.tokenFile != null then { inherit (cfg.reports) tokenFile max; } else null;
           listen = {
             host = cfg.host;
             port = cfg.port;
@@ -379,6 +384,28 @@
           '';
         };
 
+        reports = {
+          tokenFile = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+            example = "/run/user/1000/secrets/opencode_relay_reports_token";
+            description = ''
+              Enables the read-only feed, GET /reports, and the bridge's
+              `post_report` tool (which watch sessions are then allowed). The
+              file holds the feed's bearer token, which must differ from
+              relay.tokenFile's and is refused everywhere else. The feed is
+              meant for a screen with no login: it carries short titles with
+              IP addresses masked, not hostnames. Read when the unit starts.
+            '';
+          };
+
+          max = lib.mkOption {
+            type = lib.types.ints.positive;
+            default = 30;
+            description = "Feed entries kept (in the state file).";
+          };
+        };
+
         incidents = {
           command = lib.mkOption {
             type = lib.types.nullOr (lib.types.listOf lib.types.str);
@@ -584,6 +611,11 @@
               || cfg.host == "localhost"
               || cfg.host == "::1";
             message = "crann.agents.opencode.relay.tokenFile is required when host is not a loopback address.";
+          }
+          {
+            assertion =
+              cfg.reports.tokenFile == null || (cfg.tokenFile != null && cfg.reports.tokenFile != cfg.tokenFile);
+            message = "crann.agents.opencode.relay.reports.tokenFile needs relay.tokenFile, and a different file.";
           }
         ];
 

@@ -12,6 +12,7 @@ import {
   formatGrafana,
   haNotifier,
   isQuiet,
+  maskAddresses,
   opencodeClient,
 } from "./relay.ts";
 
@@ -511,5 +512,281 @@ describe("session paging", () => {
     expect(got.map((x) => x.id)).toEqual(["ses_a", "ses_b"]);
     expect(urls[1]).toContain("cursor=n1");
     expect(urls[0]).toContain("archived=false");
+  });
+
+  test("getSession returns what names a sender", async () => {
+    const f = (async () =>
+      Response.json({ data: { id: "ses_a", agent: "media", parentID: "ses_b" } })) as unknown as typeof fetch;
+    expect(await opencodeClient("http://oc", null, f).getSession!("ses_a")).toEqual({
+      agent: "media",
+      parentID: "ses_b",
+      metadata: {},
+    });
+  });
+});
+
+describe("feed", () => {
+  const FEED = "feed-only-token";
+
+  class Sessions extends FakeOpencode {
+    details: Record<string, any> = {
+      ses_sub: { agent: "media", parentID: "ses_parent" },
+      ses_watch: { metadata: { starship: "watch", group: "grafana/x" } },
+      ses_patrol: { metadata: { starship: "watch", group: "patrol/media-20261223T1000" } },
+      ses_direct: { agent: "captain", metadata: {} },
+    };
+    hang = false;
+    lookups = 0;
+    async getSession(id: string) {
+      this.lookups++;
+      if (this.hang) return new Promise<never>(() => {});
+      const d = this.details[id];
+      if (!d) throw new Error("no such session");
+      return d;
+    }
+  }
+
+  // A state file that can't take feed entries.
+  class NoReports extends StateStore {
+    save(s: any) {
+      if (s.reports?.length) throw new Error("disk full");
+      super.save(s);
+    }
+  }
+
+  function setup(opts: { max?: number; at?: string; failing?: boolean; dir?: string } = {}) {
+    const dir = opts.dir ?? mkdtempSync(join(tmpdir(), "relay-feed-"));
+    const file = join(dir, "state.json");
+    const oc = new Sessions();
+    const st = opts.failing ? new NoReports(file) : new StateStore(file);
+    const runs: string[][] = [];
+    const logs: string[] = [];
+    const incidents = { code: 0, stdout: "no open incidents\n" };
+    let clock = new Date(opts.at ?? "2026-12-22T12:00:00Z");
+    const r = createRelay({
+      config: {
+        ...config(file),
+        reports: { tokenFile: "/unused", max: opts.max },
+        incidents: { command: ["incidents"] },
+        notify: {
+          url: "http://ha",
+          service: "x",
+          timeZone: "Europe/Dublin",
+          quietStart: "00:00",
+          quietEnd: "08:00",
+          maxPerHour: 50,
+        },
+      },
+      opencode: oc,
+      state: st,
+      token: Buffer.from(TOKEN),
+      reportsToken: Buffer.from(FEED),
+      notifier: { send: async () => {} },
+      runner: async (argv) => {
+        runs.push(argv);
+        return { code: incidents.code, stdout: argv.includes("--open") ? incidents.stdout : "ok", stderr: "" };
+      },
+      log: (m) => logs.push(m),
+      now: () => clock,
+      lookupTimeoutMs: 20,
+    });
+    const call = async (name: string, args: unknown, sessionID?: string) => {
+      const _meta = sessionID ? { "ai.opencode/sessionID": sessionID } : undefined;
+      const body = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args, _meta } };
+      return ((await (await r(post("/mcp", body))).json()) as any).result;
+    };
+    const get = (token: string | null) =>
+      r(new Request("http://relay/reports", { headers: token ? { authorization: `Bearer ${token}` } : {} }));
+    const feed = async () => {
+      await r.reportsSettled();
+      return (await (await get(FEED)).json()) as any;
+    };
+    return { r, oc, st, dir, runs, logs, incidents, call, get, feed, setClock: (iso: string) => (clock = new Date(iso)) };
+  }
+
+  test("each token is good only for its own side", async () => {
+    const { r, get, oc } = setup();
+    expect((await get(FEED)).status).toBe(200);
+    expect((await get(TOKEN)).status).toBe(403);
+    expect((await get("wrong")).status).toBe(403);
+    expect((await get(null)).status).toBe(403);
+    for (const path of ["/grafana", "/event/patrol", "/escalate", "/mcp", "/reports"]) {
+      expect((await r(post(path, { summary: "x", text: "x" }, FEED))).status).toBe(403);
+    }
+    expect(oc.sessions.size).toBe(0);
+  });
+
+  test("a shared or missing token is refused at start", () => {
+    const base = { opencode: new FakeOpencode(), state: new StateStore("/unused") };
+    const cfg = { ...config("/unused"), reports: { tokenFile: "/x" } };
+    const t = Buffer.from(TOKEN);
+    expect(() => createRelay({ ...base, config: cfg, token: t, reportsToken: Buffer.from(TOKEN) })).toThrow("differ");
+    expect(() => createRelay({ ...base, config: cfg, token: t })).toThrow("need");
+    expect(() => createRelay({ ...base, config: cfg, token: null, reportsToken: t })).toThrow("need");
+  });
+
+  test("unconfigured: no tool, no route, no entries", async () => {
+    expect((await handle(new Request("http://relay/reports"))).status).toBe(405);
+    const rpc = async (method: string, params?: unknown) =>
+      ((await (await handle(post("/mcp", { jsonrpc: "2.0", id: 1, method, params }))).json()) as any).result;
+    expect((await rpc("tools/list")).tools.map((t: any) => t.name)).toEqual(["escalate", "notify_admiral"]);
+    expect((await rpc("tools/call", { name: "post_report", arguments: { title: "t" } })).isError).toBe(true);
+    await rpc("tools/call", { name: "escalate", arguments: { summary: "x" } });
+    await handle.reportsSettled();
+    expect(state.load().reports).toBeUndefined();
+  });
+
+  test("post_report is listed and takes info or warning only", async () => {
+    const { r, call, feed } = setup();
+    const list = (await (await r(post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list" }))).json()) as any;
+    expect(list.result.tools.map((t: any) => t.name)).toContain("post_report");
+    expect((await call("post_report", { title: "Media patrol complete", severity: "critical" })).isError).toBe(true);
+    expect((await call("post_report", { title: "   " })).isError).toBe(true);
+    expect((await call("post_report", { title: "Media patrol complete, nothing stuck" })).isError).toBeUndefined();
+    const { reports, generatedAt } = await feed();
+    expect(generatedAt).toBe(Date.parse("2026-12-22T12:00:00Z"));
+    expect(reports).toHaveLength(1);
+    expect(reports[0]).toMatchObject({
+      at: generatedAt,
+      kind: "report",
+      severity: "info",
+      title: "Media patrol complete, nothing stuck",
+      from: "unknown",
+    });
+  });
+
+  test("no sensitive field or address reaches the feed", async () => {
+    const { r, call, feed, incidents } = setup();
+    incidents.stdout = "2026-12-22-nas-192-168-1-9\tPing 10.0.0.7 failed\tSECRET-object\n";
+    await call(
+      "escalate",
+      { summary: "SECRET-summary", evidence: "SECRET-evidence", alert: "Down 192.168.1.20", severity: "critical", session: "ses_SECRET" },
+      "ses_watch",
+    );
+    await call("escalate", { summary: "SECRET-summary2" });
+    await r(post("/escalate", { summary: "SECRET-summary3", evidence: "SECRET-e", session: "ses_SECRET" }));
+    await call("notify_admiral", { title: "Disk at fe80::1%eth0", message: "SECRET-message", options: ["SECRET-option"] });
+    await call("log_incident", {
+      slug: "nas", title: "NAS 2001:db8::5 down", status: "open", alert: "a",
+      object: "SECRET-object", summary: "SECRET-summary4", body: "SECRET-body",
+    });
+    await call("log_incident", { update: "2026-12-22-nas-192-168-1-9", status: "resolved", summary: "SECRET-summary5" });
+    await r(post("/event/patrol", { key: "media-20261223T1000", title: "Media patrol", text: "SECRET-order" }));
+    await call("post_report", { title: `${"x".repeat(70)} 192.168.178.128` });
+    const body = await feed();
+    const text = JSON.stringify(body);
+    for (const leak of ["SECRET", "ses_", "192.168", "192-168", "10.0.0.7", "fe80", "2001:db8"]) {
+      expect(text).not.toContain(leak);
+    }
+    for (const e of body.reports) {
+      expect(e.title.length).toBeLessThanOrEqual(80);
+      for (const k of Object.keys(e)) expect(["id", "at", "kind", "severity", "title", "from", "status"]).toContain(k);
+      expect(["info", "warning"]).toContain(e.severity);
+    }
+    expect(body.reports.map((e: any) => [e.kind, e.title])).toEqual([
+      ["escalation", "Down [ip]"],
+      ["escalation", "Escalation received"],
+      ["escalation", "Escalation received"],
+      ["notification", "Disk at [ip]"],
+      ["incident", "NAS [ip] down"],
+      ["incident", "Ping [ip] failed"],
+      ["patrol", "Media patrol"],
+      ["report", `${"x".repeat(70)} [ip]`],
+    ]);
+    expect(body.reports[6].from).toBe("patrol media");
+    expect(body.incidents).toEqual([{ name: "2026-12-22-nas-[ip]", alert: "Ping [ip] failed", openedOn: "2026-12-22" }]);
+  });
+
+  test("addresses are masked, times are not", () => {
+    expect(maskAddresses("a 10.1.2.3/24 b ::1 c ::ffff:10.1.2.3 d 2001:0db8:0:0:0:ff00:42:8329")).toBe(
+      "a [ip] b [ip] c [ip] d [ip]",
+    );
+    expect(maskAddresses("ip:2001:db8::1 [fe80::2]:443")).toBe("ip:[ip] [[ip]]:443");
+    expect(maskAddresses("at 12:30:45 on 2026-12-22, std::cout")).toBe("at 12:30:45 on 2026-12-22, std::cout");
+  });
+
+  test("the sender comes from _meta and the session, never from arguments", async () => {
+    const { call, feed, oc, st } = setup();
+    await call("escalate", { summary: "x" }, "ses_watch"); // creates the bridge
+    const bridge = st.load().bridge!;
+    await call("post_report", { title: "a", from: "captain", session: bridge }, "ses_sub");
+    await call("post_report", { title: "b" }, bridge);
+    await call("post_report", { title: "c" }, "ses_patrol");
+    await call("post_report", { title: "d" }, "ses_direct");
+    await call("post_report", { title: "e" }, "ses_gone");
+    await call("post_report", { title: "f", session: "ses_sub" });
+    await call("escalate", { summary: "y", session: bridge }, "ses_watch");
+    expect((await feed()).reports.map((e: any) => e.from)).toEqual([
+      "watch",
+      "media",
+      "captain",
+      "patrol media",
+      "unknown",
+      "unknown",
+      "unknown",
+      "watch",
+    ]);
+    // watch (then cached), sub, patrol, direct, gone; the bridge needs none
+    expect(oc.lookups).toBe(5);
+  });
+
+  test("a hung lookup doesn't delay the action", async () => {
+    const { call, feed, oc } = setup();
+    oc.hang = true;
+    expect((await call("escalate", { summary: "x" }, "ses_watch")).isError).toBeUndefined();
+    expect((await feed()).reports[0].from).toBe("unknown");
+  });
+
+  test("a failing recorder fails neither escalate nor notify", async () => {
+    const { call, feed, logs, st } = setup({ failing: true });
+    expect((await call("escalate", { summary: "x" })).isError).toBeUndefined();
+    expect((await call("notify_admiral", { title: "t", message: "m" })).content[0].text).toBe("Notification sent.");
+    expect((await feed()).reports).toEqual([]);
+    expect(st.load().bridge).toBeDefined();
+    expect(logs.filter((l) => l.startsWith("report not recorded"))).toHaveLength(2);
+  });
+
+  test("a held notification is recorded at once, once, and nothing deadlocks", async () => {
+    const { r, call, feed, setClock } = setup({ at: "2026-12-22T03:00:00Z" });
+    expect((await call("notify_admiral", { title: "night", message: "m" })).content[0].text).toContain("held");
+    expect((await feed()).reports.map((e: any) => [e.title, e.status])).toEqual([["night", "held"]]);
+    setClock("2026-12-22T08:01:00Z");
+    expect(await r.flushHeld()).toBe(true);
+    expect((await feed()).reports).toHaveLength(1);
+    expect((await call("escalate", { summary: "still working" })).isError).toBeUndefined();
+  });
+
+  test("entries are capped, survive a restart and other state writes", async () => {
+    const first = setup({ max: 3 });
+    for (const t of ["1", "2", "3", "4", "5"]) await first.call("post_report", { title: t });
+    await first.r.reportsSettled();
+    const again = setup({ max: 3, dir: first.dir });
+    expect((await again.feed()).reports.map((e: any) => e.title)).toEqual(["3", "4", "5"]);
+    await again.r(post("/event/homeassistant", { key: "k", text: "t" }));
+    expect(again.st.load().reports).toHaveLength(3);
+  });
+
+  test("post_report is rate-limited per session", async () => {
+    const { call, setClock } = setup();
+    for (let i = 0; i < 6; i++) expect((await call("post_report", { title: "t" }, "ses_watch")).isError).toBeUndefined();
+    expect((await call("post_report", { title: "t" }, "ses_watch")).isError).toBe(true);
+    expect((await call("post_report", { title: "t" }, "ses_sub")).isError).toBeUndefined();
+    setClock("2026-12-22T13:01:00Z");
+    expect((await call("post_report", { title: "t" }, "ses_watch")).isError).toBeUndefined();
+  });
+
+  test("incidents come from the full output, never per request, and survive a failed refresh", async () => {
+    const { r, feed, runs, incidents } = setup();
+    expect((await feed()).incidents).toEqual([]);
+    expect(runs).toHaveLength(0);
+    incidents.stdout = Array.from({ length: 60 }, (_, i) => `2026-12-22-incident-${i}\tA \\u00b7 B\t${"o".repeat(60)}`).join("\n");
+    await r.refreshIncidents();
+    const got = (await feed()).incidents;
+    expect(got).toHaveLength(60);
+    expect(got[0]).toEqual({ name: "2026-12-22-incident-0", alert: "A · B", openedOn: "2026-12-22" });
+    incidents.code = 1;
+    await r.refreshIncidents();
+    expect((await feed()).incidents).toHaveLength(60);
+    expect(runs).toHaveLength(2);
   });
 });

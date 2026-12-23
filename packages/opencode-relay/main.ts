@@ -19,6 +19,7 @@ if (!path) {
 
 const config = loadConfig(path);
 const token = config.tokenFile ? Buffer.from(readSecret(config.tokenFile)) : null;
+const reportsToken = config.reports ? Buffer.from(readSecret(config.reports.tokenFile)) : null;
 const password = config.opencode.passwordFile ? readSecret(config.opencode.passwordFile) : null;
 const auth = password ? `${config.opencode.username ?? "opencode"}:${password}` : null;
 const notifier = config.notify
@@ -30,6 +31,7 @@ const relay = createRelay({
   opencode: opencodeClient(config.opencode.url, auth),
   state: new StateStore(config.stateFile),
   token,
+  reportsToken,
   notifier,
 });
 
@@ -52,6 +54,12 @@ if (config.retention) {
   const tick = () => relay.cull().catch((err) => console.error(`opencode-relay: cull failed: ${(err as Error).message}`));
   setTimeout(tick, 60_000);
   setInterval(tick, 3600_000);
+}
+
+// The feed's open incidents, at start and every ten minutes.
+if (config.reports && config.incidents) {
+  void relay.refreshIncidents();
+  setInterval(() => void relay.refreshIncidents(), 600_000);
 }
 
 console.error(
