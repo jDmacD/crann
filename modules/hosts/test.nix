@@ -170,6 +170,7 @@
             enable = true;
             remote = "ssh://git@example.org/test/vault.git";
             rerankOllamaUrl = "https://ollama.example.lan";
+            search.enable = true;
           };
 
           crann.remote-builder.enable = true;

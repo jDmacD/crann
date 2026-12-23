@@ -33,7 +33,12 @@
 # A UserPromptSubmit hook also injects the vault's hot cache and the pages
 # wiki-retrieve ranks highest on each session's first prompt (`recall`).
 # Raw-write blocking lives in crann.agents (claude-obsidian.blockRawVaultWrites).
-{ ... }:
+#
+# `search` (off by default, Linux) adds the `vault` MCP server, whose one
+# `search` tool ranks pages by keywords and embeddings (packages/vault-search),
+# for every agent CLI. A path unit on the keyword index and a daily timer keep
+# the embeddings current.
+{ withSystem, ... }:
 {
   flake.modules.homeManager.vault-sync =
     {
@@ -276,6 +281,33 @@
         '';
       };
 
+      # The vault, cache and sandbox are fixed here; extra options and the
+      # subcommand (`serve`, `index`) come from the caller.
+      vault-search = pkgs.writeShellScriptBin "vault-search" ''
+        exec ${lib.getExe cfg.search.package} ${
+          lib.escapeShellArgs [
+            "--vault"
+            cfg.path
+            "--cache"
+            "${config.xdg.cacheHome}/vault-search"
+            "--plugin"
+            "${obsidian.source}"
+            "--ollama-url"
+            cfg.search.ollamaUrl
+            "--model"
+            cfg.search.model
+            "--mode"
+            cfg.search.mode
+            "--k"
+            (toString cfg.search.k)
+            "--depth"
+            (toString cfg.search.depth)
+            "--bwrap"
+            "${pkgs.bubblewrap}/bin/bwrap"
+          ]
+        } "$@"
+      '';
+
       hookSet = {
         description = "Syncs the claude-obsidian vault via git and recalls it on a session's first prompt";
         version = "1.1.0";
@@ -391,6 +423,63 @@
           };
         };
 
+        search = {
+          enable = lib.mkEnableOption "the `vault` MCP server (hybrid search of the vault) and its indexer";
+
+          package = lib.mkOption {
+            type = lib.types.package;
+            default = withSystem pkgs.stdenv.hostPlatform.system (
+              { config, ... }: config.packages.vault-search
+            );
+            defaultText = lib.literalExpression "crann.packages.\${system}.vault-search";
+            description = "The vault-search package.";
+          };
+
+          mode = lib.mkOption {
+            type = lib.types.enum [
+              "hybrid"
+              "keywords"
+              "semantic"
+            ];
+            default = "hybrid";
+            description = "Which ranked lists are used: BM25, embeddings, or both merged.";
+          };
+
+          k = lib.mkOption {
+            type = lib.types.ints.between 1 1000;
+            default = 60;
+            description = ''
+              Reciprocal rank fusion constant: a page scores 1/(k + rank) in each
+              list. A small k favours each list's first hits. 60 won a blind test
+              on the technodrome vault (2026-12-23), narrowly.
+            '';
+          };
+
+          depth = lib.mkOption {
+            type = lib.types.ints.between 1 1000;
+            default = 50;
+            description = "How far down each ranked list the merge looks.";
+          };
+
+          ollamaUrl = lib.mkOption {
+            type = lib.types.str;
+            default = "http://127.0.0.1:11434";
+            description = ''
+              This host's Ollama, for embeddings. Loopback only. Where nothing
+              answers, search uses keywords alone.
+            '';
+          };
+
+          model = lib.mkOption {
+            type = lib.types.str;
+            default = "nomic-embed-text-v2-moe";
+            description = ''
+              Installed Ollama embedding model. The text sent to it carries
+              Nomic's `search_query:` and `search_document:` prefixes.
+            '';
+          };
+        };
+
         interval = lib.mkOption {
           type = lib.types.str;
           default = "5min";
@@ -414,9 +503,53 @@
             assertion = (config.crann.agents.enable or false) && obsidian.enable;
             message = "crann.vault-sync needs crann.agents with claude-obsidian enabled (import inputs.crann.modules.homeManager.agents).";
           }
+          {
+            assertion = cfg.search.enable -> pkgs.stdenv.hostPlatform.isLinux;
+            message = "crann.vault-sync.search needs Linux (bubblewrap and systemd).";
+          }
+          {
+            assertion =
+              cfg.search.enable
+              ->
+                builtins.match "http://(localhost|127\\.0\\.0\\.1|\\[::1])(:[0-9]+)?/?" cfg.search.ollamaUrl
+                != null;
+            message = "crann.vault-sync.search.ollamaUrl must be http on loopback.";
+          }
         ];
 
-        home.packages = [ vault-sync ];
+        home.packages = [ vault-sync ] ++ lib.optional cfg.search.enable vault-search;
+
+        programs.mcp = lib.mkIf cfg.search.enable {
+          enable = true;
+          servers.vault = {
+            command = lib.getExe vault-search;
+            args = [ "serve" ];
+          };
+        };
+
+        systemd.user.services.vault-search-index = lib.mkIf cfg.search.enable {
+          Unit.Description = "Embed new vault chunks for vault-search";
+          Service = {
+            Type = "oneshot";
+            ExecStart = "${lib.getExe vault-search} index";
+          };
+        };
+
+        # vault-sync rewrites the keyword index whenever committed pages change.
+        systemd.user.paths.vault-search-index = lib.mkIf cfg.search.enable {
+          Unit.Description = "Watch the vault's keyword index for vault-search";
+          Path.PathChanged = "${cfg.path}/.vault-meta/bm25/index.json";
+          Install.WantedBy = [ "paths.target" ];
+        };
+
+        systemd.user.timers.vault-search-index = lib.mkIf cfg.search.enable {
+          Unit.Description = "Daily vault-search indexing";
+          Timer = {
+            OnCalendar = "daily";
+            Persistent = true;
+          };
+          Install.WantedBy = [ "timers.target" ];
+        };
 
         crann.agents.hooks.vault-sync = hookSet;
 
