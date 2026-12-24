@@ -233,6 +233,44 @@ export function match(inventory: Inventory, ...texts: string[]): string[] {
   return [...new Set(hits)].sort();
 }
 
+// ---------- claims of exploitation ----------
+
+// Read by code, so an article can't talk the model into lowering its urgency.
+// Matched against normalised clauses.
+const CLAIM = new RegExp(
+  `\\b(?:${[
+    "(?:exploit|exploits|exploited|exploiting|exploitation) in the wild",
+    "in the wild (?:exploit|exploits|exploitation)",
+    "actively (?:exploited|exploiting|exploits)",
+    "active (?:exploitation|attacks?)",
+    "under (?:active )?(?:exploitation|attack)",
+    "known (?:to be )?exploited",
+    "(?:is|are|was|were|being|been|now) exploited",
+    "exploited (?:by|in) (?:attacks?|attackers?|hackers?|ransomware)",
+    "(?:attackers?|hackers?|actors?) (?:are |is |have been |has been |began |started )?exploiting",
+    "exploitation (?:has been |was |is |has )?(?:observed|detected|confirmed|reported)",
+    "(?:observed|confirmed|detected) exploitation",
+    "(?:zero|0) ?days?",
+  ].join("|")})\\b`,
+  "g",
+);
+
+// Only a negation that leads straight up to the claim counts, with nothing but
+// these words between. Anything less clear stays a claim.
+const FILLER =
+  "a|an|any|the|this|that|these|it|its|their|flaws?|bugs?|issues?|vulnerability|vulnerabilities|" +
+  "has|have|is|are|was|were|be|being|been|yet|currently|actively|active|successfully|of";
+const NEGATOR = new RegExp(
+  "\\b(?:no (?:current |public )?(?:evidence|indications?|reports?|signs?|knowledge)(?: of| that)?" +
+    "|not (?:currently |yet )?aware(?: of| that)?|unaware(?: of| that)?|no known|no|not|never" +
+    `|(?:has|have|is|are|was|were)n t)(?: (?:${FILLER})){0,6} $`,
+);
+
+export function claimsExploitation(...texts: string[]): boolean {
+  const clauses = texts.flatMap((t) => t.split(/[.!?;:,()]+/)).map(normalise);
+  return clauses.some((c) => [...c.matchAll(CLAIM)].some((m) => !NEGATOR.test(c.slice(0, m.index))));
+}
+
 // ---------- extraction ----------
 
 export interface Extraction {
@@ -427,7 +465,19 @@ export interface Item {
   link: string;
   matched: string[];
   cves: string[];
+  claimed: boolean; // exploitation, as found by code (KEV: listed)
   extraction: Extraction | null | undefined; // null: unparsed; undefined: no model (KEV)
+}
+
+// The code's finding, and a note when the model says otherwise.
+function exploitation(i: Item): string[] {
+  if (i.source === "kev") return ["exploitation: listed by CISA as known exploited"];
+  const lines = [`exploitation claimed in the text (checked by code): ${i.claimed ? "yes" : "no"}`];
+  const model = i.extraction?.exploited;
+  if (model && (i.claimed ? model !== "yes" : model === "yes")) {
+    lines.push(`note: the model disagrees, it says "${model}"`);
+  }
+  return lines;
 }
 
 interface Day {
@@ -439,7 +489,7 @@ interface Day {
 const md = (s: string) => s.replace(/[\\`*_[\]<>#|!]/g, "\\$&");
 
 function renderItem(i: Item): string {
-  const lines = [`### ${md(i.title) || i.id}`, ""];
+  const lines = [`### ${md(i.title) || i.id}`, "", ...exploitation(i).map((l) => `- ${l}`)];
   if (i.link) lines.push(`- link: <${i.link}>`);
   if (i.matched.length) lines.push(`- matched: ${md(i.matched.join(", "))}`);
   if (i.cves.length) lines.push(`- CVEs: ${i.cves.join(", ")}`);
@@ -499,7 +549,12 @@ const inert = (s: string) =>
 
 export function relayEvent(i: Item) {
   const x = i.extraction;
-  const lines = [`matched: ${i.matched.join(", ")}`, `source: ${i.source}`, "The title is the article's own (untrusted)."];
+  const lines = [
+    ...exploitation(i),
+    `matched: ${i.matched.join(", ")}`,
+    `source: ${i.source}`,
+    "The title is the article's own (untrusted).",
+  ];
   if (i.cves.length) lines.push(`cves: ${i.cves.join(", ")}`);
   if (i.link) lines.push(`link: ${i.link.replace(/[[\]`]/g, (c) => encodeURIComponent(c))}`);
   if (x === null) lines.push("unparsed: the model gave no usable answer");
@@ -512,7 +567,8 @@ export function relayEvent(i: Item) {
     key: i.id,
     title: clean(`${i.matched.join(", ")}: ${inert(i.title)}`, MAX_TITLE),
     text: lines.join("\n"),
-    severity: i.source === "kev" || x?.exploited === "yes" ? "warning" : "info",
+    // Either the code or the model can raise it; neither can lower it.
+    severity: i.claimed || x?.exploited === "yes" ? "warning" : "info",
   };
 }
 
@@ -698,6 +754,7 @@ async function readNews(config: Config, deps: Deps, inventory: Inventory, store:
         link,
         matched: match(inventory, rawTitle, text, ...fields),
         cves: [...new Set([...cves, ...(extraction?.cves ?? [])])].slice(0, MAX_CVES),
+        claimed: claimsExploitation(rawTitle, text),
         extraction,
       },
     };
@@ -743,6 +800,7 @@ async function readKev(config: Config, deps: Deps, inventory: Inventory, store: 
       link: `https://nvd.nist.gov/vuln/detail/${v.cveID}`,
       matched: match(inventory, ...texts),
       cves: [v.cveID],
+      claimed: true,
       extraction: undefined,
     });
     seen.add(v.cveID);
