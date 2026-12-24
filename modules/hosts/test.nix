@@ -200,6 +200,10 @@
                 repo = "example-org/example-app";
                 product = "Example App";
               }
+              {
+                package = "github.com/example-org/example-app";
+                product = "Example App";
+              }
             ];
             pending = {
               enable = true;

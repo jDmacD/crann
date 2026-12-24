@@ -124,9 +124,12 @@ class World {
       }
       if (url.host === "kev.invalid") return Response.json({ vulnerabilities: this.kev });
       if (url.host === "api.github.com") {
-        expect(init.redirect).toBe("error");
-        const [, , owner, name, what] = url.pathname.split("/");
-        const repo = `${owner}/${name}`;
+        expect(init.redirect).toBe("manual");
+        const [, , owner, name, rest] = url.pathname.split("/");
+        // GitHub's global advisories are kept under the package's name.
+        const global = url.pathname === "/advisories";
+        const what = global ? "security-advisories" : rest;
+        const repo = global ? url.searchParams.get("affects")! : `${owner}/${name}`;
         this.githubCalls.push({ repo, auth: init.headers.authorization });
         const other = this.github(repo);
         if (other) return other;
@@ -621,6 +624,55 @@ describe("advisories", () => {
     expect(w.posts.at(-1).key).toStartWith("ghsa-aaaa-bbbb-0001");
   });
 
+  test("a moved or missing repository is noted, not a failure", async () => {
+    for (const status of [301, 404]) {
+      const w = new World();
+      config.stateDir = join(dir, `state-${status}`);
+      config.advisories = { ...watch(APP, OTHER), minIntervalMinutes: 360 };
+      w.github = (repo) => (repo === APP ? new Response(null, { status }) : undefined);
+      const asked = () => w.githubCalls.filter((c) => c.repo === APP).length;
+      expect(await runOnce(config, w.deps)).toBe(true);
+      expect(await runOnce(config, w.deps)).toBe(true);
+      expect(asked()).toBe(1);
+      const md = readFileSync(join(config.stateDir, "digest", "2026-03-01.md"), "utf8");
+      expect(md).toContain(`Advisories of ${APP}: moved or missing: check the configured name.`);
+      expect(md).toContain(`Advisory baseline recorded for ${OTHER}`);
+      w.time += 360 * 60_000;
+      await runOnce(config, w.deps);
+      expect(asked()).toBe(2);
+    }
+  });
+
+  test("a package's advisories take the same path", async () => {
+    const w = new World();
+    const name = "github.com/example-org/app";
+    config.digestOnly = false;
+    config.advisories = { repos: [{ package: name, product: "Example App" }], minIntervalMinutes: 0 };
+    const global = (n: number, fixed: string | null, html_url: string) => ({
+      ...advisory(n),
+      html_url,
+      vulnerabilities: [{ package: { name }, vulnerable_version_range: ">= 12.0.0", first_patched_version: fixed }],
+    });
+    const page = "https://github.com/advisories/GHSA-aaaa-bbbb-0002";
+    w.advisories[name] = [global(1, "1.0", page)];
+    await runOnce(config, w.deps);
+    expect(w.posts).toHaveLength(0);
+    expect(digest()).toContain(`Advisory baseline recorded for ${name}: 1`);
+
+    w.advisories[name] = [global(2, null, page), global(1, "1.0", page)];
+    await runOnce(config, w.deps);
+    expect(w.posts).toHaveLength(1);
+    expect(w.posts[0].text).toContain(`advisory: GHSA-aaaa-bbbb-0002 (new) from ${name}`);
+    expect(w.posts[0].text).toContain("patched not stated");
+    expect(w.posts[0].text).toContain(`link: ${page}`);
+
+    w.advisories[name] = [global(2, "13.0.1", "https://evil.invalid/x"), global(1, "1.0", page)];
+    await runOnce(config, w.deps);
+    expect(w.posts[1].text).toContain("(changed)");
+    expect(w.posts[1].text).toContain("patched 13.0.1");
+    expect(w.posts[1].text).toContain("link: https://github.com/advisories/GHSA-aaaa-bbbb-0002");
+  });
+
   test("a failed post leaves the advisory for the next run", async () => {
     const w = new World();
     config.digestOnly = false;
@@ -759,13 +811,21 @@ describe("pending updates", () => {
       "PR #12 open, to v1.28: chore(deps): update docker.io/library/nginx docker tag to v1.28",
     ]);
     expect((await after(2, blocked))[1]).toStartWith("update blocked (PR #7), to v2:");
-    expect(await after(3, current)).toEqual(["current: docker.io/library/nginx 1.28", "no update listed"]);
+    expect(await after(3, current)).toEqual([
+      "current: docker.io/library/nginx 1.28",
+      "no update listed (Renovate can miss packages that moved or were retired)",
+    ]);
     expect(await after(4, "Something else entirely")).toEqual(["update status unknown"]);
     expect(await after(5)).toEqual(["update status unknown"]);
     w.github = () => {
       throw new TypeError("connection refused");
     };
     expect(await after(6, open)).toEqual(["update status unknown"]);
+    w.github = () => undefined;
+    const elsewhere = board("Open", "", "`docker.io/library/caddy 2.10`");
+    expect(await after(7, elsewhere)).toEqual([
+      `nginx: no dependency matched by name in ${DEPLOY}; it may be listed under another name`,
+    ]);
     expect(w.chats.map((c) => JSON.stringify(c)).join()).not.toContain("docker tag");
   });
 

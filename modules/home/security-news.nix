@@ -257,9 +257,20 @@
               lib.types.submodule {
                 options = {
                   repo = lib.mkOption {
-                    type = lib.types.strMatching "[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9_.-]+";
+                    type = lib.types.nullOr (lib.types.strMatching "[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9_.-]+");
+                    default = null;
                     example = "example-org/example-app";
-                    description = "GitHub repository, owner/name.";
+                    description = "GitHub repository, owner/name, for its own advisories.";
+                  };
+                  package = lib.mkOption {
+                    type = lib.types.nullOr lib.types.str;
+                    default = null;
+                    example = "github.com/example-org/example-app";
+                    description = ''
+                      Instead of repo: a package name, for GitHub's reviewed
+                      advisories affecting it (`GET /advisories?affects=…`).
+                      For projects that publish none in their repository.
+                    '';
                   };
                   product = lib.mkOption {
                     type = lib.types.str;
@@ -275,10 +286,10 @@
             );
             default = [ ];
             description = ''
-              Repositories whose published security advisories are read. The
-              first sight of one records a baseline; later new advisories, and
-              changes to severity, vulnerable range or patched versions, are
-              reported.
+              Repositories or packages whose published security advisories
+              are read. The first sight of one records a baseline; later new
+              advisories, and changes to severity, vulnerable range or patched
+              versions, are reported.
             '';
           };
           tokenFile = lib.mkOption {
@@ -337,6 +348,10 @@
           {
             assertion = cfg.inventory.kubeconfig != null || cfg.inventory.products != [ ];
             message = "crann.security-news.inventory needs a kubeconfig or products: nothing would match.";
+          }
+          {
+            assertion = lib.all (s: (s.repo == null) != (s.package == null)) cfg.advisories.repos;
+            message = "Each of crann.security-news.advisories.repos needs a repo or a package, not both.";
           }
           {
             assertion = cfg.pending.enable -> cfg.pending.tokenFile != null && cfg.pending.repos != [ ];

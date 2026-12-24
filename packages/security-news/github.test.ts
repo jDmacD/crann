@@ -1,5 +1,17 @@
 import { describe, expect, test } from "bun:test";
-import { RateLimited, describe as statusOf, fingerprint, githubGet, listAdvisories, parseAdvisory, parseDashboard } from "./github.ts";
+import {
+  Gone,
+  NOT_LISTED,
+  RateLimited,
+  describe as statusOf,
+  fingerprint,
+  githubGet,
+  listAdvisories,
+  parseAdvisory,
+  parseDashboard,
+} from "./github.ts";
+
+const NONE_LISTED = "no update listed (Renovate can miss packages that moved or were retired)";
 
 const NOW = 1_000_000_000_000;
 
@@ -55,8 +67,9 @@ describe("the dashboard", () => {
     ]);
     expect(statusOf(d, about("postgres"))[1]).toStartWith("update blocked (PR #7), to v19:");
     expect(statusOf(d, about("redis"))[1]).toStartWith("update pending, no PR yet, to v9:");
-    expect(statusOf(d, about("caddy"))).toEqual(["current: caddy 2.10", "no update listed"]);
-    expect(statusOf(d, about("sonarr"))).toEqual(["not listed"]);
+    expect(statusOf(d, about("caddy"))).toEqual(["current: caddy 2.10", NONE_LISTED]);
+    expect(statusOf(d, about("sonarr"))).toEqual([NOT_LISTED]);
+    expect(NOT_LISTED).toContain("by name");
   });
 
   test("anything unexpected is not read", () => {
@@ -118,11 +131,48 @@ describe("the API", () => {
         const headers: Record<string, string> = urls.length === 1 ? { link: `<${next}>; rel="next"` } : {};
         return Response.json([advisory], { headers });
       }) as unknown as typeof fetch;
-    const r = await listAdvisories(pages("https://api.github.com/page2"), "o/r", null, NOW);
+    const r = await listAdvisories(pages("https://api.github.com/page2"), { repo: "o/r" }, null, NOW);
     expect(urls).toHaveLength(2);
     expect(r.advisories).toHaveLength(1);
     urls.length = 0;
-    await expect(listAdvisories(pages("https://evil.invalid/x"), "o/r", "ghp_x", NOW)).rejects.toThrow("not a GitHub");
+    const evil = pages("https://evil.invalid/x");
+    await expect(listAdvisories(evil, { repo: "o/r" }, "ghp_x", NOW)).rejects.toThrow("not a GitHub");
     expect(urls).toHaveLength(1);
+  });
+
+  test("a redirect is reported, never followed", async () => {
+    const calls: any[] = [];
+    const moved = (status: number) =>
+      (async (url: string, init: any) => {
+        calls.push([url, init.redirect]);
+        return new Response(null, { status, headers: { location: "https://evil.invalid/x" } });
+      }) as unknown as typeof fetch;
+    const get = (status: number) => githubGet(moved(status), "https://api.github.com/x", "ghp_x", NOW);
+    await expect(get(301)).rejects.toBeInstanceOf(Gone);
+    await expect(get(404)).rejects.toBeInstanceOf(Gone);
+    await expect(get(302)).rejects.toThrow("GitHub answered 302");
+    expect(calls).toEqual(Array(3).fill(["https://api.github.com/x", "manual"]));
+  });
+
+  test("a package's global advisory: its own ranges, first patched version, github.com links", () => {
+    const raw = {
+      ghsa_id: "GHSA-aaaa-bbbb-cccc",
+      severity: "high",
+      html_url: "https://github.com/advisories/GHSA-aaaa-bbbb-cccc",
+      vulnerabilities: [
+        { package: { name: "github.com/example-org/app" }, vulnerable_version_range: "< 12", first_patched_version: null },
+        { package: { name: "github.com/example-org/app/v2" }, vulnerable_version_range: "< 2", first_patched_version: "2" },
+        { package: { name: "something-else" }, vulnerable_version_range: "< 1", first_patched_version: "1" },
+      ],
+    };
+    const a = parseAdvisory(raw, "github.com/example-org/app")!;
+    expect(a.vulnerabilities.map((v) => [v.range, v.patched])).toEqual([
+      ["< 12", ""],
+      ["< 2", "2"],
+    ]);
+    expect(a.url).toBe(raw.html_url);
+    for (const url of ["https://github.com.evil.invalid/x", "http://github.com/x", "https://a@github.com/x", "nonsense"]) {
+      expect(parseAdvisory({ ...raw, html_url: url })!.url).toBe("");
+    }
   });
 });

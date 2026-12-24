@@ -20,7 +20,10 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
   type Advisory,
+  type AdvisorySource,
   type Dashboard,
+  Gone,
+  NOT_LISTED,
   RateLimited,
   describe,
   fingerprint,
@@ -78,7 +81,8 @@ export interface Config {
   };
   kev?: { url: string } | null;
   advisories?: {
-    repos: { repo: string; product: string }[];
+    // Each names a repository or a package.
+    repos: (AdvisorySource & { product: string })[];
     tokenFile?: string | null;
     minIntervalMinutes: number;
   } | null;
@@ -88,6 +92,7 @@ export interface Config {
 
 // owner/name, nothing that could change the API path.
 const REPO = /^[A-Za-z0-9][\w.-]*\/(?!\.{1,2}$)[\w.-]+$/;
+const PACKAGE = /^[A-Za-z0-9@][\w@./:-]{0,200}$/;
 
 export function loadConfig(path: string): Config {
   const c = JSON.parse(readFileSync(path, "utf8")) as Config;
@@ -97,7 +102,11 @@ export function loadConfig(path: string): Config {
   }
   if (!c.ollama?.url || !c.ollama.model) throw new Error("config: ollama.url and model are required");
   if (c.digestOnly === false && !c.relay?.url) throw new Error("config: relay.url is required unless digestOnly");
-  const repos = [...(c.advisories?.repos.map((r) => r.repo) ?? []), ...(c.pending?.repos ?? [])];
+  const sources = c.advisories?.repos ?? [];
+  if (!sources.every((s) => Boolean(s.repo) !== Boolean(s.package) && (!s.package || PACKAGE.test(s.package)))) {
+    throw new Error("config: each advisory entry names a repo or a package");
+  }
+  const repos = [...sources.flatMap((s) => (s.repo ? [s.repo] : [])), ...(c.pending?.repos ?? [])];
   if (!repos.every((r) => REPO.test(r))) throw new Error("config: repositories are written owner/name");
   return c;
 }
@@ -481,8 +490,10 @@ export interface State {
   kev?: { seen: string[] };
   advisories?: {
     blockedUntil?: number; // GitHub's rate limit
-    // A repository appears once its baseline is taken.
+    // A source appears once its baseline is taken: "owner/name" or
+    // "package:…".
     repos: Record<string, { fetched: number; seen: Record<string, string> }>;
+    missing?: Record<string, number>; // when last found moved or missing
   };
   // Who first reported each CVE, among KEV and advisories.
   cves?: Record<string, { from: string; date: string }>;
@@ -505,7 +516,7 @@ export interface Item {
 }
 
 export interface AdvisoryFacts {
-  repo: string;
+  from: string; // the repository or package asked about
   ghsa: string;
   severity: Advisory["severity"];
   change: "new" | "changed";
@@ -520,7 +531,7 @@ const MAX_VULNERABILITIES = 10;
 function advisoryLines(a: AdvisoryFacts, text: (s: string) => string): string[] {
   const value = (s: string) => (s ? text(s) : "not stated");
   const lines = [
-    `advisory: ${a.ghsa} (${a.change}${a.withdrawn ? ", WITHDRAWN" : ""}) from ${text(a.repo)}`,
+    `advisory: ${a.ghsa} (${a.change}${a.withdrawn ? ", WITHDRAWN" : ""}) from ${text(a.from)}`,
     `severity: ${a.severity}`,
     ...a.vulnerabilities
       .slice(0, MAX_VULNERABILITIES)
@@ -676,10 +687,12 @@ function updateLookup(config: Config, deps: Deps, inventory: Inventory) {
       const absent: string[] = [];
       for (const [repo, dashboard] of dashboards) {
         const lines = dashboard ? describe(dashboard, matches) : ["update status unknown"];
-        if (lines.length === 1 && lines[0] === "not listed") absent.push(repo);
+        if (lines.length === 1 && lines[0] === NOT_LISTED) absent.push(repo);
         else found.push(...lines.map((l) => `${product} (${repo}): ${clean(l, MAX_TITLE)}`));
       }
-      if (absent.length) found.push(`${product}: not listed in ${absent.join(", ")}`);
+      if (absent.length) {
+        found.push(`${product}: no dependency matched by name in ${absent.join(", ")}; it may be listed under another name`);
+      }
       return found;
     });
   };
@@ -693,7 +706,7 @@ function alreadyReported(state: State, item: Item): string[] {
   });
 }
 
-const origin = (i: Item) => (i.advisory ? `the ${i.advisory.repo} advisory` : "CISA KEV");
+const origin = (i: Item) => (i.advisory ? `the ${i.advisory.from} advisory` : "CISA KEV");
 
 function remember(state: State, item: Item, now: Date) {
   if (item.source === "miniflux") return;
@@ -943,20 +956,23 @@ async function readKev(config: Config, deps: Deps, inventory: Inventory, store: 
   }
 }
 
-function advisoryItem(repo: string, product: string, a: Advisory, change: "new" | "changed"): Item {
+function advisoryItem(source: AdvisorySource, product: string, a: Advisory, change: "new" | "changed"): Item {
+  const from = source.repo ?? source.package!;
   const short = (s: string) => clean(stripHtml(s), MAX_VERSIONS);
   return {
     // A changed advisory is a new item.
     id: `${a.ghsa.toLowerCase()}-${fingerprint(a).slice(0, 8)}`,
     source: "advisory",
     title: clean(stripHtml(a.summary), MAX_TITLE) || a.ghsa,
-    link: `https://github.com/${repo}/security/advisories/${a.ghsa}`,
+    link: source.repo
+      ? `https://github.com/${source.repo}/security/advisories/${a.ghsa}`
+      : a.url || `https://github.com/advisories/${a.ghsa}`,
     matched: [product],
     cves: a.cve ? [a.cve] : [],
     claimed: claimsExploitation(stripHtml(a.summary), stripHtml(a.description).slice(0, MAX_MATCH_TEXT)),
     extraction: undefined,
     advisory: {
-      repo,
+      from,
       ghsa: a.ghsa,
       severity: a.severity,
       change,
@@ -980,11 +996,13 @@ async function readAdvisories(config: Config, deps: Deps, _inventory: Inventory,
     return;
   }
   const token = cfg.tokenFile ? githubToken(cfg.tokenFile) : null;
-  const fetched = (repo: string) => state.repos[repo]?.fetched ?? 0;
+  const missing = (state.missing ??= {});
+  const sources = cfg.repos.map((r) => ({ ...r, key: r.repo ?? `package:${r.package}`, name: r.repo ?? r.package! }));
+  const asked = (key: string) => Math.max(state.repos[key]?.fetched ?? 0, missing[key] ?? 0);
   // Longest unchecked first, so a rate limit can't starve the end of the list.
-  const due = cfg.repos
-    .filter((r) => now - fetched(r.repo) >= cfg.minIntervalMinutes * 60_000)
-    .sort((a, b) => fetched(a.repo) - fetched(b.repo));
+  const due = sources
+    .filter((s) => now - asked(s.key) >= cfg.minIntervalMinutes * 60_000)
+    .sort((a, b) => asked(a.key) - asked(b.key));
   const block = (until: number) => {
     state.blockedUntil = until;
     store.save();
@@ -993,22 +1011,24 @@ async function readAdvisories(config: Config, deps: Deps, _inventory: Inventory,
   };
 
   let failed = 0;
-  for (const { repo, product } of due) {
+  for (const source of due) {
+    const { key, name, product } = source;
     let blockedUntil: number | null = null;
     try {
-      const r = await listAdvisories(deps.fetch, repo, token, now);
+      const r = await listAdvisories(deps.fetch, source, token, now);
       blockedUntil = r.blockedUntil;
-      const known = state.repos[repo];
+      delete missing[key];
+      const known = state.repos[key];
       if (!known) {
         const seen = Object.fromEntries(r.advisories.map((a) => [a.ghsa, fingerprint(a)]));
-        note(config.stateDir, deps.now(), `Advisory baseline recorded for ${repo}: ${r.advisories.length}, none reported.`);
-        state.repos[repo] = { fetched: now, seen };
+        note(config.stateDir, deps.now(), `Advisory baseline recorded for ${name}: ${r.advisories.length}, none reported.`);
+        state.repos[key] = { fetched: now, seen };
         store.save();
       } else {
         // Oldest update first.
         const changed = r.advisories.filter((a) => known.seen[a.ghsa] !== fingerprint(a)).reverse();
         for (const a of changed.slice(0, config.maxEntries)) {
-          await store.deliver(advisoryItem(repo, product, a, a.ghsa in known.seen ? "changed" : "new"));
+          await store.deliver(advisoryItem(source, product, a, a.ghsa in known.seen ? "changed" : "new"));
           known.seen[a.ghsa] = fingerprint(a);
           store.save();
         }
@@ -1018,15 +1038,22 @@ async function readAdvisories(config: Config, deps: Deps, _inventory: Inventory,
       }
     } catch (err) {
       if (err instanceof RateLimited) return block(err.until);
-      failed++;
-      deps.log(`advisories of ${repo}: ${(err as Error).message}`);
+      deps.log(`advisories of ${name}: ${(err as Error).message}`);
+      if (err instanceof Gone) {
+        // Not worth a failed unit on every run: say so and ask again later.
+        missing[key] = now;
+        store.save();
+        note(config.stateDir, deps.now(), `Advisories of ${name}: moved or missing: check the configured name.`);
+      } else {
+        failed++;
+      }
     }
     if (blockedUntil) {
       block(blockedUntil);
       break;
     }
   }
-  if (failed) throw new Error(`${failed} of ${due.length} repositories failed`);
+  if (failed) throw new Error(`${failed} of ${due.length} advisory sources failed`);
 }
 
 // One run. False if any source failed; what it didn't handle is retried.
