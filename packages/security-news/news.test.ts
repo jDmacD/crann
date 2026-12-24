@@ -251,7 +251,7 @@ describe("claims of exploitation", () => {
   test("a zero-day title raises severity", async () => {
     const w = new World();
     config.digestOnly = false;
-    w.entries = [entry(1, "nginx zero-day"), entry(2, "nginx 0\u20111day"), entry(3, "nginx release notes")];
+    w.entries = [entry(1, "nginx zero-day"), entry(2, "nginx 0\u2011day"), entry(3, "nginx release notes")];
     await runOnce(config, w.deps);
     expect(w.posts.map((p) => p.severity)).toEqual(["warning", "warning", "info"]);
   });
