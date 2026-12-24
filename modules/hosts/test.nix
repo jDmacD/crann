@@ -43,6 +43,7 @@
       config.flake.modules.homeManager.remote-builder
       config.flake.modules.homeManager.yazi
       config.flake.modules.homeManager.vault-sync
+      config.flake.modules.homeManager.security-news
       (
         { pkgs, ... }:
         {
@@ -183,6 +184,27 @@
           ];
 
           crann.yazi.enable = true;
+
+          crann.security-news = {
+            enable = true;
+            after = [ "sops-nix.service" ];
+            miniflux = {
+              url = "https://miniflux.example.invalid";
+              categoryId = 1;
+              tokenFile = "/run/secrets/miniflux_token";
+            };
+            relay.tokenFile = "/run/secrets/opencode_relay_token";
+            inventory = {
+              kubeconfig = "/home/test/.kube/readonly.yaml";
+              products = [
+                {
+                  name = "Home Assistant";
+                  aliases = [ "hass" ];
+                }
+              ];
+              imageRules.argocd.aliases = [ "Argo CD" ];
+            };
+          };
 
           # Theming for the terminal module is surfaced here, on the host, not
           # baked into the module. Stylix autoEnables every target it knows
