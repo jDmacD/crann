@@ -1,10 +1,12 @@
 // security-news: matches security news against what is actually running.
 //
-// Each run reads new entries from one Miniflux category and new entries of
-// CISA's Known Exploited Vulnerabilities (KEV) list, matches them against an
+// Each run reads new entries from one Miniflux category, new entries of CISA's
+// Known Exploited Vulnerabilities (KEV) list and new or changed security
+// advisories of configured GitHub repositories, matches them against an
 // inventory (running container images plus configured products) and writes a
-// daily Markdown digest. With digestOnly off, matches are posted to
-// opencode-relay's /event/<source> instead.
+// daily Markdown digest. With digestOnly off, matches are also posted to
+// opencode-relay's /event/<source>. Matched items can carry what Renovate's
+// dashboards say about pending updates (github.ts).
 //
 // Article text is untrusted. A local Ollama model extracts a few fields from
 // it (no tools, JSON schema, validated here), and matching is plain code over
@@ -16,6 +18,19 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import {
+  type Advisory,
+  type AdvisorySource,
+  type Dashboard,
+  Gone,
+  NOT_LISTED,
+  RateLimited,
+  describe,
+  fingerprint,
+  githubToken,
+  listAdvisories,
+  readDashboard,
+} from "./github.ts";
 
 export const KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json";
 
@@ -27,6 +42,7 @@ const MAX_PRODUCTS = 50;
 const MAX_CVES = 100;
 const MAX_MATCH_TEXT = 500_000;
 const RECENT = 1000;
+const RECENT_CVES = 2000;
 const MAX_REFUSED = 3; // entries in a row
 const MAX_STUCK_RUNS = 3;
 
@@ -64,7 +80,19 @@ export interface Config {
     imageRules: Record<string, ImageRule>;
   };
   kev?: { url: string } | null;
+  advisories?: {
+    // Each names a repository or a package.
+    repos: (AdvisorySource & { product: string })[];
+    tokenFile?: string | null;
+    minIntervalMinutes: number;
+  } | null;
+  // Renovate dashboards to quote for matched products.
+  pending?: { repos: string[]; tokenFile: string } | null;
 }
+
+// owner/name, nothing that could change the API path.
+const REPO = /^[A-Za-z0-9][\w.-]*\/(?!\.{1,2}$)[\w.-]+$/;
+const PACKAGE = /^[A-Za-z0-9@][\w@./:-]{0,200}$/;
 
 export function loadConfig(path: string): Config {
   const c = JSON.parse(readFileSync(path, "utf8")) as Config;
@@ -74,6 +102,12 @@ export function loadConfig(path: string): Config {
   }
   if (!c.ollama?.url || !c.ollama.model) throw new Error("config: ollama.url and model are required");
   if (c.digestOnly === false && !c.relay?.url) throw new Error("config: relay.url is required unless digestOnly");
+  const sources = c.advisories?.repos ?? [];
+  if (!sources.every((s) => Boolean(s.repo) !== Boolean(s.package) && (!s.package || PACKAGE.test(s.package)))) {
+    throw new Error("config: each advisory entry names a repo or a package");
+  }
+  const repos = [...sources.flatMap((s) => (s.repo ? [s.repo] : [])), ...(c.pending?.repos ?? [])];
+  if (!repos.every((r) => REPO.test(r))) throw new Error("config: repositories are written owner/name");
   return c;
 }
 
@@ -454,19 +488,58 @@ export interface State {
     stuck?: { id: number; runs: number };
   };
   kev?: { seen: string[] };
+  advisories?: {
+    blockedUntil?: number; // GitHub's rate limit
+    // A source appears once its baseline is taken: "owner/name" or
+    // "package:…".
+    repos: Record<string, { fetched: number; seen: Record<string, string> }>;
+    missing?: Record<string, number>; // when last found moved or missing
+  };
+  // Who first reported each CVE, among KEV and advisories.
+  cves?: Record<string, { from: string; date: string }>;
 }
 
 // ---------- the digest ----------
 
 export interface Item {
   id: string;
-  source: "miniflux" | "kev";
+  source: "miniflux" | "kev" | "advisory";
   title: string;
   link: string;
   matched: string[];
   cves: string[];
   claimed: boolean; // exploitation, as found by code (KEV: listed)
-  extraction: Extraction | null | undefined; // null: unparsed; undefined: no model (KEV)
+  extraction: Extraction | null | undefined; // null: unparsed; undefined: no model
+  advisory?: AdvisoryFacts;
+  also?: string[]; // CVEs another source reported first
+  updates?: string[]; // from Renovate's dashboards
+}
+
+export interface AdvisoryFacts {
+  from: string; // the repository or package asked about
+  ghsa: string;
+  severity: Advisory["severity"];
+  change: "new" | "changed";
+  withdrawn: boolean;
+  vulnerabilities: Advisory["vulnerabilities"];
+}
+
+const UPDATES_HEADING = "update status (from Renovate's dashboards; says nothing about whether you are affected):";
+const MAX_VULNERABILITIES = 10;
+
+// One line per fact; `text` makes values from outside safe for where they go.
+function advisoryLines(a: AdvisoryFacts, text: (s: string) => string): string[] {
+  const value = (s: string) => (s ? text(s) : "not stated");
+  const lines = [
+    `advisory: ${a.ghsa} (${a.change}${a.withdrawn ? ", WITHDRAWN" : ""}) from ${text(a.from)}`,
+    `severity: ${a.severity}`,
+    ...a.vulnerabilities
+      .slice(0, MAX_VULNERABILITIES)
+      .map((v) => `${value(v.package)}: vulnerable ${value(v.range)}, patched ${value(v.patched)}`),
+  ];
+  const more = a.vulnerabilities.length - MAX_VULNERABILITIES;
+  if (more > 0) lines.push(`(${more} more packages)`);
+  return lines;
 }
 
 // The code's finding, and a note when the model says otherwise.
@@ -493,6 +566,9 @@ function renderItem(i: Item): string {
   if (i.link) lines.push(`- link: <${i.link}>`);
   if (i.matched.length) lines.push(`- matched: ${md(i.matched.join(", "))}`);
   if (i.cves.length) lines.push(`- CVEs: ${i.cves.join(", ")}`);
+  if (i.advisory) lines.push(...advisoryLines(i.advisory, md).map((l) => `- ${l}`));
+  for (const a of i.also ?? []) lines.push(`- ${md(a)}`);
+  if (i.updates?.length) lines.push(`- ${md(UPDATES_HEADING)}`, ...i.updates.map((u) => `  - ${md(u)}`));
   if (i.extraction === null) lines.push("- unparsed: the model gave no usable answer");
   if (i.extraction) {
     const x = i.extraction;
@@ -529,9 +605,10 @@ function digest(stateDir: string, now: Date, change: (day: Day) => void) {
   writeAtomic(`${base}.md`, renderDigest(date, day));
 }
 
-const note = (stateDir: string, now: Date, text: string) =>
+// With a prefix, the note replaces an earlier one that starts the same way.
+const note = (stateDir: string, now: Date, text: string, prefix = text) =>
   digest(stateDir, now, (d) => {
-    if (!d.notes.includes(text)) d.notes.push(text);
+    d.notes = [...d.notes.filter((n) => !n.startsWith(prefix)), text];
   });
 
 // ---------- the relay ----------
@@ -553,10 +630,14 @@ export function relayEvent(i: Item) {
     ...exploitation(i),
     `matched: ${i.matched.join(", ")}`,
     `source: ${i.source}`,
-    "The title is the article's own (untrusted).",
+    "The title is the source's own (untrusted).",
   ];
   if (i.cves.length) lines.push(`cves: ${i.cves.join(", ")}`);
   if (i.link) lines.push(`link: ${i.link.replace(/[[\]`]/g, (c) => encodeURIComponent(c))}`);
+  if (i.advisory) lines.push(...advisoryLines(i.advisory, inert));
+  lines.push(...(i.also ?? []).map(inert));
+  if (i.updates?.length) lines.push(UPDATES_HEADING, ...i.updates.map((u) => `  ${inert(u)}`));
+  const serious = !i.advisory?.withdrawn && ["critical", "high"].includes(i.advisory?.severity ?? "");
   if (x === null) lines.push("unparsed: the model gave no usable answer");
   if (x) {
     lines.push("", "Model output (untrusted, generated from the article):", `exploited: ${x.exploited}`);
@@ -568,7 +649,7 @@ export function relayEvent(i: Item) {
     title: clean(`${i.matched.join(", ")}: ${inert(i.title)}`, MAX_TITLE),
     text: lines.join("\n"),
     // Either the code or the model can raise it; neither can lower it.
-    severity: i.claimed || x?.exploited === "yes" ? "warning" : "info",
+    severity: i.claimed || serious || x?.exploited === "yes" ? "warning" : "info",
   };
 }
 
@@ -578,10 +659,80 @@ const readToken = (path: string) => {
   return t;
 };
 
+// What Renovate's dashboards say about each matched product. They are read
+// once per run, when first needed. Never throws: a failure reads "unknown".
+function updateLookup(config: Config, deps: Deps, inventory: Inventory) {
+  const cfg = config.pending;
+  let loaded: Promise<[string, Dashboard | null][]> | undefined;
+  const load = () =>
+    Promise.all(
+      cfg!.repos.map(async (repo): Promise<[string, Dashboard | null]> => {
+        try {
+          return [repo, await readDashboard(deps.fetch, repo, githubToken(cfg!.tokenFile), deps.now().getTime())];
+        } catch (err) {
+          deps.log(`dashboard ${repo}: ${(err as Error).message}`);
+          return [repo, null];
+        }
+      }),
+    );
+  return async (products: string[]): Promise<string[]> => {
+    if (!cfg?.repos.length) return [];
+    const dashboards = await (loaded ??= load());
+    return products.flatMap((product) => {
+      const own = inventory.terms.filter((t) => t.product === product).map((t) => t.needle);
+      const needles = own.length ? own : spellings(product);
+      const matches = (text: string) =>
+        needles.some((n) => normalise(text).includes(n)) || imageName(text) === product;
+      const found: string[] = [];
+      const absent: string[] = [];
+      for (const [repo, dashboard] of dashboards) {
+        const lines = dashboard ? describe(dashboard, matches) : ["update status unknown"];
+        if (lines.length === 1 && lines[0] === NOT_LISTED) absent.push(repo);
+        else found.push(...lines.map((l) => `${product} (${repo}): ${clean(l, MAX_TITLE)}`));
+      }
+      if (absent.length) {
+        found.push(`${product}: no dependency matched by name in ${absent.join(", ")}; it may be listed under another name`);
+      }
+      return found;
+    });
+  };
+}
+
+// Notes where another source got to a CVE first.
+function alreadyReported(state: State, item: Item): string[] {
+  return item.cves.flatMap((cve) => {
+    const prior = state.cves?.[cve];
+    return prior && prior.from !== origin(item) ? [`${cve} was already reported by ${prior.from} on ${prior.date}`] : [];
+  });
+}
+
+const origin = (i: Item) => (i.advisory ? `the ${i.advisory.from} advisory` : "CISA KEV");
+
+function remember(state: State, item: Item, now: Date) {
+  if (item.source === "miniflux") return;
+  const cves = (state.cves ??= {});
+  for (const cve of item.cves) cves[cve] ??= { from: origin(item), date: now.toISOString().slice(0, 10) };
+  for (const old of Object.keys(cves).slice(0, -RECENT_CVES)) delete cves[old];
+}
+
 // Returns once the item is where it belongs; throws if it isn't. The digest
 // comes first, so there is a local record and a failure here repeats, never
 // loses, an item.
-async function deliver(config: Config, deps: Deps, item: Item) {
+async function deliver(
+  config: Config,
+  deps: Deps,
+  state: State,
+  updates: ReturnType<typeof updateLookup>,
+  found: Item,
+) {
+  const item: Item = { ...found };
+  if (item.source !== "miniflux") item.also = alreadyReported(state, item);
+  if (item.matched.length) item.updates = await updates(item.matched);
+  await send(config, deps, item);
+  remember(state, item, deps.now());
+}
+
+async function send(config: Config, deps: Deps, item: Item) {
   digest(config.stateDir, deps.now(), (d) => {
     d.items = [...d.items.filter((i) => i.id !== item.id), item];
   });
@@ -646,12 +797,7 @@ async function loadInventory(config: Config, deps: Deps): Promise<Inventory> {
   const { unmatched } = inventory;
   if (unmatched.length) {
     const prefix = "Generic image names without a rule (not matched)";
-    digest(config.stateDir, deps.now(), (d) => {
-      d.notes = [
-        ...d.notes.filter((n) => !n.startsWith(prefix)),
-        `${prefix}: ${unmatched.length}: ${unmatched.join(", ")}. See inventory.md.`,
-      ];
-    });
+    note(config.stateDir, deps.now(), `${prefix}: ${unmatched.length}: ${unmatched.join(", ")}. See inventory.md.`, prefix);
   }
   // For the reader, to tune products and imageRules.
   const terms = inventory.terms.map((t) => `- ${md(t.product)}: ${t.needle.trim()}`);
@@ -668,6 +814,7 @@ async function loadInventory(config: Config, deps: Deps): Promise<Inventory> {
 interface Store {
   state: State;
   save(): void;
+  deliver(item: Item): Promise<void>;
 }
 
 // A source reads what is new since its own part of the state, matches it,
@@ -715,7 +862,7 @@ async function readNews(config: Config, deps: Deps, inventory: Inventory, store:
   // Too many in a row and the run stops with the position still before them.
   const held: { id: number; key: string; item: Item }[] = [];
   const commit = async ({ id, key, item }: (typeof held)[number]) => {
-    await deliver(config, deps, item);
+    await store.deliver(item);
     position.recent = [...position.recent, key].slice(-RECENT);
     position.lastEntryId = id;
     store.save();
@@ -793,7 +940,7 @@ async function readKev(config: Config, deps: Deps, inventory: Inventory, store: 
   for (const v of fresh) {
     if (seen.has(v.cveID)) continue;
     const texts = [v.vendorProject, v.product, v.vulnerabilityName, v.shortDescription].map(stripHtml);
-    await deliver(config, deps, {
+    await store.deliver({
       id: `kev-${v.cveID}`,
       source: "kev",
       title: clean(stripHtml(v.vulnerabilityName) || v.cveID, MAX_TITLE),
@@ -809,17 +956,121 @@ async function readKev(config: Config, deps: Deps, inventory: Inventory, store: 
   }
 }
 
+function advisoryItem(source: AdvisorySource, product: string, a: Advisory, change: "new" | "changed"): Item {
+  const from = source.repo ?? source.package!;
+  const short = (s: string) => clean(stripHtml(s), MAX_VERSIONS);
+  return {
+    // A changed advisory is a new item.
+    id: `${a.ghsa.toLowerCase()}-${fingerprint(a).slice(0, 8)}`,
+    source: "advisory",
+    title: clean(stripHtml(a.summary), MAX_TITLE) || a.ghsa,
+    link: source.repo
+      ? `https://github.com/${source.repo}/security/advisories/${a.ghsa}`
+      : a.url || `https://github.com/advisories/${a.ghsa}`,
+    matched: [product],
+    cves: a.cve ? [a.cve] : [],
+    claimed: claimsExploitation(stripHtml(a.summary), stripHtml(a.description).slice(0, MAX_MATCH_TEXT)),
+    extraction: undefined,
+    advisory: {
+      from,
+      ghsa: a.ghsa,
+      severity: a.severity,
+      change,
+      withdrawn: a.withdrawn,
+      vulnerabilities: a.vulnerabilities.map((v) => ({
+        package: short(v.package),
+        range: short(v.range),
+        patched: short(v.patched),
+      })),
+    },
+  };
+}
+
+// No model: an advisory belongs to its configured product.
+async function readAdvisories(config: Config, deps: Deps, _inventory: Inventory, store: Store) {
+  const cfg = config.advisories!;
+  const state = (store.state.advisories ??= { repos: {} });
+  const now = deps.now().getTime();
+  if ((state.blockedUntil ?? 0) > now) {
+    deps.log(`advisories wait for GitHub's rate limit until ${new Date(state.blockedUntil!).toISOString()}`);
+    return;
+  }
+  const token = cfg.tokenFile ? githubToken(cfg.tokenFile) : null;
+  const missing = (state.missing ??= {});
+  const sources = cfg.repos.map((r) => ({ ...r, key: r.repo ?? `package:${r.package}`, name: r.repo ?? r.package! }));
+  const asked = (key: string) => Math.max(state.repos[key]?.fetched ?? 0, missing[key] ?? 0);
+  // Longest unchecked first, so a rate limit can't starve the end of the list.
+  const due = sources
+    .filter((s) => now - asked(s.key) >= cfg.minIntervalMinutes * 60_000)
+    .sort((a, b) => asked(a.key) - asked(b.key));
+  const block = (until: number) => {
+    state.blockedUntil = until;
+    store.save();
+    const prefix = "GitHub's rate limit was reached";
+    note(config.stateDir, deps.now(), `${prefix}; advisory checks wait until ${new Date(until).toISOString()}.`, prefix);
+  };
+
+  let failed = 0;
+  for (const source of due) {
+    const { key, name, product } = source;
+    let blockedUntil: number | null = null;
+    try {
+      const r = await listAdvisories(deps.fetch, source, token, now);
+      blockedUntil = r.blockedUntil;
+      delete missing[key];
+      const known = state.repos[key];
+      if (!known) {
+        const seen = Object.fromEntries(r.advisories.map((a) => [a.ghsa, fingerprint(a)]));
+        note(config.stateDir, deps.now(), `Advisory baseline recorded for ${name}: ${r.advisories.length}, none reported.`);
+        state.repos[key] = { fetched: now, seen };
+        store.save();
+      } else {
+        // Oldest update first.
+        const changed = r.advisories.filter((a) => known.seen[a.ghsa] !== fingerprint(a)).reverse();
+        for (const a of changed.slice(0, config.maxEntries)) {
+          await store.deliver(advisoryItem(source, product, a, a.ghsa in known.seen ? "changed" : "new"));
+          known.seen[a.ghsa] = fingerprint(a);
+          store.save();
+        }
+        // With some left over, the next run looks again.
+        if (changed.length <= config.maxEntries) known.fetched = now;
+        store.save();
+      }
+    } catch (err) {
+      if (err instanceof RateLimited) return block(err.until);
+      deps.log(`advisories of ${name}: ${(err as Error).message}`);
+      if (err instanceof Gone) {
+        // Not worth a failed unit on every run: say so and ask again later.
+        missing[key] = now;
+        store.save();
+        note(config.stateDir, deps.now(), `Advisories of ${name}: moved or missing: check the configured name.`);
+      } else {
+        failed++;
+      }
+    }
+    if (blockedUntil) {
+      block(blockedUntil);
+      break;
+    }
+  }
+  if (failed) throw new Error(`${failed} of ${due.length} advisory sources failed`);
+}
+
 // One run. False if any source failed; what it didn't handle is retried.
 export async function runOnce(config: Config, deps: Deps): Promise<boolean> {
   const statePath = join(config.stateDir, "state.json");
   const state = readJson<State>(statePath) ?? {};
-  const store: Store = { state, save: () => writeAtomic(statePath, JSON.stringify(state)) };
   const inventory = await loadInventory(config, deps);
+  const updates = updateLookup(config, deps, inventory);
+  const store: Store = {
+    state,
+    save: () => writeAtomic(statePath, JSON.stringify(state)),
+    deliver: (item) => deliver(config, deps, state, updates, item),
+  };
 
-  // A place for a later lookup of pending updates per match: between
-  // matching and delivery, in deliver().
   const sources: [string, Source][] = [];
   if (config.kev) sources.push(["KEV", readKev]);
+  if (config.advisories?.repos.length) sources.push(["Advisories", readAdvisories]);
   sources.push(["Miniflux", readNews]);
 
   let ok = true;

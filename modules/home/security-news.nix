@@ -1,9 +1,10 @@
 # security-news, home-manager class: a user timer that reads one Miniflux
-# category and CISA's Known Exploited Vulnerabilities list, matches them
-# against the cluster's running images and configured products, and writes a
-# daily digest under stateDir/digest. With digestOnly = false, matches go to
-# opencode-relay (crann.agents.opencode.relay) as events instead.
-# See packages/security-news/news.ts. Linux only.
+# category, CISA's Known Exploited Vulnerabilities list and GitHub repository
+# advisories, matches them against the cluster's running images and configured
+# products, and writes a daily digest under stateDir/digest. With
+# digestOnly = false, matches also go to opencode-relay
+# (crann.agents.opencode.relay) as events. See packages/security-news/news.ts.
+# Linux only.
 { withSystem, ... }:
 {
   flake.modules.homeManager.security-news =
@@ -41,6 +42,12 @@
             inherit (cfg.inventory) kubeconfig products imageRules;
           };
           kev = if cfg.kev.enable then { inherit (cfg.kev) url; } else null;
+          advisories =
+            if cfg.advisories.repos == [ ] then
+              null
+            else
+              { inherit (cfg.advisories) repos tokenFile minIntervalMinutes; };
+          pending = if cfg.pending.enable then { inherit (cfg.pending) repos tokenFile; } else null;
         }
       );
     in
@@ -61,6 +68,13 @@
           type = lib.types.str;
           default = "hourly";
           description = "systemd OnCalendar expression.";
+        };
+
+        randomizedDelaySec = lib.mkOption {
+          type = lib.types.str;
+          default = "0";
+          example = "10min";
+          description = "systemd RandomizedDelaySec: spread each run over this long.";
         };
 
         after = lib.mkOption {
@@ -237,6 +251,80 @@
           };
         };
 
+        advisories = {
+          repos = lib.mkOption {
+            type = lib.types.listOf (
+              lib.types.submodule {
+                options = {
+                  repo = lib.mkOption {
+                    type = lib.types.nullOr (lib.types.strMatching "[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9_.-]+");
+                    default = null;
+                    example = "example-org/example-app";
+                    description = "GitHub repository, owner/name, for its own advisories.";
+                  };
+                  package = lib.mkOption {
+                    type = lib.types.nullOr lib.types.str;
+                    default = null;
+                    example = "github.com/example-org/example-app";
+                    description = ''
+                      Instead of repo: a package name, for GitHub's reviewed
+                      advisories affecting it (`GET /advisories?affects=…`).
+                      For projects that publish none in their repository.
+                    '';
+                  };
+                  product = lib.mkOption {
+                    type = lib.types.str;
+                    example = "Example App";
+                    description = ''
+                      The product its advisories are about; they always count
+                      as a match. Use an inventory name so the update lookup
+                      finds it.
+                    '';
+                  };
+                };
+              }
+            );
+            default = [ ];
+            description = ''
+              Repositories or packages whose published security advisories
+              are read. The first sight of one records a baseline; later new
+              advisories, and changes to severity, vulnerable range or patched
+              versions, are reported.
+            '';
+          };
+          tokenFile = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+            description = ''
+              Optional file holding a GitHub token, to raise the limit of 60
+              requests an hour per address. It needs no permissions.
+            '';
+          };
+          minIntervalMinutes = lib.mkOption {
+            type = lib.types.ints.positive;
+            default = 360;
+            description = "Least time between reads of one repository.";
+          };
+        };
+
+        pending = {
+          enable = lib.mkEnableOption "quoting Renovate's Dependency Dashboards for matched products";
+          repos = lib.mkOption {
+            type = lib.types.listOf (lib.types.strMatching "[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9_.-]+");
+            default = [ ];
+            example = [ "example-org/example-deployments" ];
+            description = "Repositories with a Dependency Dashboard issue opened by renovate[bot].";
+          };
+          tokenFile = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+            description = ''
+              File holding a fine-grained GitHub token for `repos` with
+              Issues: read and nothing else. Sent only to api.github.com.
+            '';
+          };
+        };
+
         kev = {
           enable = lib.mkOption {
             type = lib.types.bool;
@@ -260,6 +348,14 @@
           {
             assertion = cfg.inventory.kubeconfig != null || cfg.inventory.products != [ ];
             message = "crann.security-news.inventory needs a kubeconfig or products: nothing would match.";
+          }
+          {
+            assertion = lib.all (s: (s.repo == null) != (s.package == null)) cfg.advisories.repos;
+            message = "Each of crann.security-news.advisories.repos needs a repo or a package, not both.";
+          }
+          {
+            assertion = cfg.pending.enable -> cfg.pending.tokenFile != null && cfg.pending.repos != [ ];
+            message = "crann.security-news.pending needs repos and a tokenFile.";
           }
           {
             # The relay copies patrol titles to its /reports feed.
@@ -290,6 +386,7 @@
           Timer = {
             OnCalendar = cfg.schedule;
             Persistent = true;
+            RandomizedDelaySec = cfg.randomizedDelaySec;
           };
           Install.WantedBy = [ "timers.target" ];
         };

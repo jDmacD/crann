@@ -1,6 +1,6 @@
-# Matches security news (a Miniflux category and CISA's KEV list) against the
-# running container images and configured products; see news.ts. Run by
-# crann.security-news.
+# Matches security news (a Miniflux category, CISA's KEV list and GitHub
+# repository advisories) against the running container images and configured
+# products; see news.ts. Run by crann.security-news.
 #
 #   security-news /path/to/config.json
 #
@@ -21,7 +21,9 @@ stdenvNoCC.mkDerivation {
     fileset = lib.fileset.unions [
       ./main.ts
       ./news.ts
+      ./github.ts
       ./news.test.ts
+      ./github.test.ts
     ];
   };
 
@@ -42,7 +44,7 @@ stdenvNoCC.mkDerivation {
   installPhase = ''
     runHook preInstall
     mkdir -p $out/lib/security-news
-    cp main.ts news.ts $out/lib/security-news/
+    cp main.ts news.ts github.ts $out/lib/security-news/
     makeWrapper ${lib.getExe bun} $out/bin/security-news \
       --add-flags "run $out/lib/security-news/main.ts"
     runHook postInstall

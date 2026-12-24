@@ -194,6 +194,22 @@
               tokenFile = "/run/secrets/miniflux_token";
             };
             relay.tokenFile = "/run/secrets/opencode_relay_token";
+            randomizedDelaySec = "10min";
+            advisories.repos = [
+              {
+                repo = "example-org/example-app";
+                product = "Example App";
+              }
+              {
+                package = "github.com/example-org/example-app";
+                product = "Example App";
+              }
+            ];
+            pending = {
+              enable = true;
+              repos = [ "example-org/example-deployments" ];
+              tokenFile = "/run/secrets/github_issues_token";
+            };
             inventory = {
               kubeconfig = "/home/test/.kube/readonly.yaml";
               products = [
