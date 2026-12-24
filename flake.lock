@@ -558,17 +558,17 @@
         "tinted-zed": "tinted-zed"
       },
       "locked": {
-        "lastModified": 1798136061,
-        "narHash": "sha256-+TJ2/+0aTnJ3sVHinhO5s5i7KsNVF1/Q0sQ8NcLKU0I=",
+        "lastModified": 1798138203,
+        "narHash": "sha256-XRJ2QNgW19yLfJoXilA+VOdmN5hLkMgbJnbOziyej8Q=",
         "owner": "nix-community",
         "repo": "stylix",
-        "rev": "8f38f72a7b68549701c4febe58314853b2eaf735",
+        "rev": "3e12aa6235f1b78f3543876125cf48c67a056e3b",
         "type": "github"
       },
       "original": {
         "owner": "nix-community",
         "repo": "stylix",
-        "rev": "8f38f72a7b68549701c4febe58314853b2eaf735",
+        "rev": "3e12aa6235f1b78f3543876125cf48c67a056e3b",
         "type": "github"
       }
     },
