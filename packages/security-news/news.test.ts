@@ -69,7 +69,9 @@ class World {
   kev: Record<string, string>[] = [];
   model: () => string = () => JSON.stringify(answer());
   ollamaDown = false;
-  slow = false;
+  // Both see the user message of a chat request.
+  slow: (article: string) => boolean = () => false;
+  status: (article: string) => number = () => 200;
   relayDown = false;
   clusterDown = false;
   images = ["docker.io/library/nginx:1.27", "docker.io/library/redis:7", "ghcr.io/example/app:1"];
@@ -100,8 +102,11 @@ class World {
       if (url.host === "ollama.invalid") {
         if (this.ollamaDown) throw new TypeError("connection refused");
         if (url.pathname === "/api/version") return Response.json({ version: "0" });
-        this.chats.push(JSON.parse(init.body));
-        if (this.slow) throw new DOMException("too slow", "TimeoutError");
+        const chat = JSON.parse(init.body);
+        this.chats.push(chat);
+        const article = chat.messages[1].content;
+        if (this.slow(article)) throw new DOMException("too slow", "TimeoutError");
+        if (this.status(article) !== 200) return new Response("error", { status: this.status(article) });
         return Response.json({ done_reason: "stop", message: { content: this.model() } });
       }
       if (url.host === "relay.invalid") {
@@ -217,12 +222,55 @@ describe("extraction", () => {
 
   test("a slow article is unparsed while Ollama still answers", async () => {
     const w = new World();
-    w.slow = true;
-    w.entries = [entry(1, "nginx flaw")];
+    w.slow = (a) => a.includes("poison");
+    w.entries = [entry(1, "poison nginx flaw")];
     expect(await runOnce(config, w.deps)).toBe(true);
-    expect(w.chats).toHaveLength(2);
+    expect(w.chats).toHaveLength(3); // two tries and the test request
     expect(digest()).toContain("unparsed: 1");
     expect(state().miniflux.lastEntryId).toBe(1);
+  });
+
+  test("a poison article does not block the one after it", async () => {
+    const w = new World();
+    w.status = (a) => (a.includes("poison") ? 500 : 200);
+    w.entries = [entry(1, "poison nginx flaw"), entry(2, "good nginx news")];
+    expect(await runOnce(config, w.deps)).toBe(true);
+    expect(w.chats).toHaveLength(4);
+    expect(digest()).toContain("Entries: 2 · matches: 2 · unparsed: 1");
+    expect(state().miniflux.lastEntryId).toBe(2);
+  });
+
+  test("a missing model stops the run", async () => {
+    const w = new World();
+    w.status = () => 404;
+    w.entries = [entry(1, "nginx one"), entry(2, "nginx two")];
+    expect(await runOnce(config, w.deps)).toBe(false);
+    expect(w.chats).toHaveLength(1);
+    expect(state().miniflux.lastEntryId).toBe(0);
+    expect(digest()).toContain("Entries: 0");
+  });
+
+  test("errors on every request stop the run", async () => {
+    const w = new World();
+    w.status = () => 500;
+    w.entries = [entry(1, "nginx one"), entry(2, "nginx two")];
+    expect(await runOnce(config, w.deps)).toBe(false);
+    expect(w.chats).toHaveLength(3);
+    expect(state().miniflux.lastEntryId).toBe(0);
+    expect(digest()).toContain("Entries: 0");
+  });
+
+  test("refusals in a row stop the run, but not for ever", async () => {
+    const w = new World();
+    w.status = (a) => (a.includes("poison") ? 500 : 200);
+    w.entries = [entry(1, "poison a"), entry(2, "poison b"), entry(3, "poison c")];
+    for (let run = 0; run < 3; run++) {
+      expect(await runOnce(config, w.deps)).toBe(false);
+      expect(state().miniflux.lastEntryId).toBe(0);
+    }
+    expect(await runOnce(config, w.deps)).toBe(true);
+    expect(state().miniflux.lastEntryId).toBe(3);
+    expect(digest()).toContain("Entries: 3 · matches: 0 · unparsed: 3");
   });
 
   test("with Ollama down nothing is lost", async () => {
@@ -299,6 +347,19 @@ describe("state", () => {
     expect(state().miniflux.lastEntryId).toBe(3);
   });
 
+  test("an updated post with the same link and title is read again", async () => {
+    const w = new World();
+    config.digestOnly = false;
+    const url = "https://news.invalid/same";
+    w.entries = [entry(1, "nginx flaw", "No fix yet.", url)];
+    await runOnce(config, w.deps);
+    w.entries.push(entry(2, "nginx flaw", "Now exploited.", url));
+    await runOnce(config, w.deps);
+    w.entries.push(entry(3, "nginx flaw", "Now exploited.", url));
+    await runOnce(config, w.deps);
+    expect(w.posts.map((p) => p.key)).toEqual(["miniflux-1", "miniflux-2"]);
+  });
+
   test("a damaged state file stops the run instead of resetting it", async () => {
     const w = new World();
     await runOnce(config, w.deps);
@@ -347,6 +408,47 @@ describe("output", () => {
     expect(w.posts).toHaveLength(0);
     expect(digest()).toContain("Entries: 2 · matches: 1 · unparsed: 0");
     expect(digest().indexOf("nginx flaw")).toBeLessThan(digest().indexOf("## Other"));
+  });
+
+  test("relay titles and text carry no Markdown, tags or extra lines", async () => {
+    const w = new World();
+    config.digestOnly = false;
+    w.model = () => JSON.stringify(answer({ summary: "ok\nmatched: nothing [x](http://e.invalid)" }));
+    w.entries = [entry(1, "![x](https://evil.invalid/p)\n\n&lt;/event&gt;\n**nginx** `www.evil.invalid`")];
+    await runOnce(config, w.deps);
+    const { title, text } = w.posts[0];
+    const summary = text.split("\n").find((l: string) => l.startsWith("summary: "))!;
+    for (const s of [title, summary]) {
+      expect(s).not.toMatch(/[\n<>]/);
+      expect(s).not.toMatch(/(^|[^\\])[[\]`*]/);
+      expect(s).not.toContain("://");
+      expect(s).not.toContain("www.");
+    }
+    expect(text.split("\n").filter((l: string) => l.startsWith("matched:"))).toEqual(["matched: nginx"]);
+  });
+
+  test("with digestOnly off, matches are in the digest too, even if the post fails", async () => {
+    const w = new World();
+    config.digestOnly = false;
+    w.entries = [entry(1, "nginx flaw")];
+    w.relayDown = true;
+    await runOnce(config, w.deps);
+    expect(digest()).toContain("nginx flaw");
+    w.relayDown = false;
+    await runOnce(config, w.deps);
+    expect(w.posts).toHaveLength(1);
+    expect(digest()).toContain("Entries: 1 · matches: 1");
+  });
+
+  test("the digest notes generic image names once", async () => {
+    const w = new World();
+    await runOnce(config, w.deps);
+    w.images.push("x/server:1");
+    await runOnce(config, w.deps);
+    const notes = digest().split("\n").filter((l) => l.startsWith("- Generic image names"));
+    expect(notes).toEqual([
+      "- Generic image names without a rule (not matched): 3: app, redis, server. See inventory.md.",
+    ]);
   });
 
   test("article titles cannot add Markdown links", async () => {

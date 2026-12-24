@@ -27,6 +27,8 @@ const MAX_PRODUCTS = 50;
 const MAX_CVES = 100;
 const MAX_MATCH_TEXT = 500_000;
 const RECENT = 1000;
+const MAX_REFUSED = 3; // entries in a row
+const MAX_STUCK_RUNS = 3;
 
 // ---------- configuration ----------
 
@@ -300,44 +302,63 @@ export interface Deps {
 
 const isTimeout = (err: unknown) => ["TimeoutError", "AbortError"].includes((err as Error)?.name);
 
-// One retry for output that doesn't validate and for timeouts; then null
-// ("unparsed"). Throws Unavailable when Ollama itself isn't answering.
+// The server and model work, but gave no answer for this article.
+export const REFUSED = "refused";
+
+// One retry, for output that doesn't validate, timeouts and error statuses.
+// Then null ("unparsed") if the model answered, or REFUSED if it didn't but a
+// harmless test request still gets through. Throws Unavailable when the model
+// is missing or the test request fails too: that would hit every article.
 export async function extract(
   cfg: Config["ollama"],
   title: string,
   text: string,
   maxChars: number,
   deps: Pick<Deps, "fetch">,
-): Promise<Extraction | null> {
+): Promise<Extraction | null | typeof REFUSED> {
   const base = cfg.url.replace(/\/+$/, "");
   const mark = randomUUID();
-  const body = JSON.stringify({
-    model: cfg.model,
-    stream: false,
-    think: false,
-    format: SCHEMA,
-    options: { temperature: 0, num_ctx: cfg.numCtx, num_predict: cfg.numPredict, num_gpu: cfg.numGpu },
-    messages: [
-      { role: "system", content: SYSTEM },
-      { role: "user", content: `ARTICLE ${mark}\n${title}\n\n${text.slice(0, maxChars)}\nEND ${mark}` },
-    ],
-  });
-  let timedOut = false;
+  const chat = (article: string) =>
+    deps.fetch(`${base}/api/chat`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: cfg.model,
+        stream: false,
+        think: false,
+        format: SCHEMA,
+        options: { temperature: 0, num_ctx: cfg.numCtx, num_predict: cfg.numPredict, num_gpu: cfg.numGpu },
+        messages: [
+          { role: "system", content: SYSTEM },
+          { role: "user", content: `ARTICLE ${mark}\n${article}\nEND ${mark}` },
+        ],
+      }),
+      signal: AbortSignal.timeout(cfg.timeoutSeconds * 1000),
+    });
+  const healthy = async () => {
+    try {
+      return (await deps.fetch(`${base}/api/version`, { signal: AbortSignal.timeout(10_000) })).ok;
+    } catch {
+      return false;
+    }
+  };
+
+  let answered = true; // whether the last attempt got an answer
   for (let attempt = 0; attempt < 2; attempt++) {
     let raw: string;
+    answered = false;
     try {
-      const res = await deps.fetch(`${base}/api/chat`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body,
-        signal: AbortSignal.timeout(cfg.timeoutSeconds * 1000),
-      });
-      if (!res.ok) throw new Unavailable(`Ollama answered ${res.status}`);
+      const res = await chat(`${title}\n\n${text.slice(0, maxChars)}`);
+      if (res.status === 404) throw new Unavailable(`Ollama answered 404: is the model ${cfg.model} installed?`);
+      if (!res.ok) {
+        if (!(await healthy())) throw new Unavailable(`Ollama answered ${res.status} and is not healthy`);
+        continue;
+      }
       raw = await res.text();
+      answered = true;
     } catch (err) {
       if (err instanceof Unavailable) throw err;
       if (!isTimeout(err)) throw new Unavailable(`Ollama unreachable: ${(err as Error).message}`);
-      timedOut = true;
       continue;
     }
     try {
@@ -350,16 +371,15 @@ export async function extract(
       // not JSON: retry
     }
   }
-  // A slow article is "unparsed"; a hung or unreachable server is not.
-  if (timedOut) {
-    try {
-      const res = await deps.fetch(`${base}/api/version`, { signal: AbortSignal.timeout(10_000) });
-      if (!res.ok) throw new Error(`${res.status}`);
-    } catch {
-      throw new Unavailable("Ollama timed out and does not answer");
-    }
+  if (answered) return null;
+  let works = false;
+  try {
+    works = (await chat("Test\n\nNothing to report.")).ok;
+  } catch {
+    // counted as not working
   }
-  return null;
+  if (!works) throw new Unavailable("Ollama fails or times out on a test request too");
+  return REFUSED;
 }
 
 // ---------- files ----------
@@ -388,7 +408,13 @@ function readJson<T>(path: string): T | undefined {
 }
 
 export interface State {
-  miniflux?: { categoryId: number; lastEntryId: number; recent: string[] };
+  miniflux?: {
+    categoryId: number;
+    lastEntryId: number;
+    recent: string[];
+    // The entry a run last stopped at because Ollama kept refusing.
+    stuck?: { id: number; runs: number };
+  };
   kev?: { seen: string[] };
 }
 
@@ -460,20 +486,31 @@ const note = (stateDir: string, now: Date, text: string) =>
 
 // ---------- the relay ----------
 
+// For text from the article or the model: one line with no tags, Markdown or
+// autolinks. The relay only collapses a title's whitespace and fences its own
+// <event> and <alert> tags, and agents quote events into rendered replies.
+const inert = (s: string) =>
+  clean(s, MAX_SUMMARY)
+    .replace(/</g, "‹")
+    .replace(/>/g, "›")
+    .replace(/[\\`*_[\]#|!~]/g, "\\$&")
+    .replace(/:\/\//g, ": //")
+    .replace(/www\./gi, "www .");
+
 export function relayEvent(i: Item) {
   const x = i.extraction;
-  const lines = [`matched: ${i.matched.join(", ")}`, `source: ${i.source}`];
+  const lines = [`matched: ${i.matched.join(", ")}`, `source: ${i.source}`, "The title is the article's own (untrusted)."];
   if (i.cves.length) lines.push(`cves: ${i.cves.join(", ")}`);
-  if (i.link) lines.push(`link: ${i.link}`);
+  if (i.link) lines.push(`link: ${i.link.replace(/[[\]`]/g, (c) => encodeURIComponent(c))}`);
   if (x === null) lines.push("unparsed: the model gave no usable answer");
   if (x) {
     lines.push("", "Model output (untrusted, generated from the article):", `exploited: ${x.exploited}`);
-    if (x.affected_versions) lines.push(`affected_versions: ${x.affected_versions}`);
-    if (x.summary) lines.push(`summary: ${x.summary}`);
+    if (x.affected_versions) lines.push(`affected_versions: ${inert(x.affected_versions)}`);
+    if (x.summary) lines.push(`summary: ${inert(x.summary)}`);
   }
   return {
     key: i.id,
-    title: clean(`${i.matched.join(", ")}: ${i.title}`, MAX_TITLE),
+    title: clean(`${i.matched.join(", ")}: ${inert(i.title)}`, MAX_TITLE),
     text: lines.join("\n"),
     severity: i.source === "kev" || x?.exploited === "yes" ? "warning" : "info",
   };
@@ -485,15 +522,14 @@ const readToken = (path: string) => {
   return t;
 };
 
-// Returns once the item is where it belongs; throws if it isn't.
+// Returns once the item is where it belongs; throws if it isn't. The digest
+// comes first, so there is a local record and a failure here repeats, never
+// loses, an item.
 async function deliver(config: Config, deps: Deps, item: Item) {
-  const digestOnly = config.digestOnly !== false;
-  if (digestOnly || !item.matched.length) {
-    digest(config.stateDir, deps.now(), (d) => {
-      d.items = [...d.items.filter((i) => i.id !== item.id), item];
-    });
-    return;
-  }
+  digest(config.stateDir, deps.now(), (d) => {
+    d.items = [...d.items.filter((i) => i.id !== item.id), item];
+  });
+  if (config.digestOnly !== false || !item.matched.length) return;
   const relay = config.relay!;
   const token = relay.tokenFile ? readToken(relay.tokenFile) : null;
   const res = await deps.fetch(`${relay.url.replace(/\/+$/, "")}/event/${relay.source}`, {
@@ -551,6 +587,16 @@ async function loadInventory(config: Config, deps: Deps): Promise<Inventory> {
     }
   }
   const inventory = buildInventory(images, cfg);
+  const { unmatched } = inventory;
+  if (unmatched.length) {
+    const prefix = "Generic image names without a rule (not matched)";
+    digest(config.stateDir, deps.now(), (d) => {
+      d.notes = [
+        ...d.notes.filter((n) => !n.startsWith(prefix)),
+        `${prefix}: ${unmatched.length}: ${unmatched.join(", ")}. See inventory.md.`,
+      ];
+    });
+  }
   // For the reader, to tune products and imageRules.
   const terms = inventory.terms.map((t) => `- ${md(t.product)}: ${t.needle.trim()}`);
   writeAtomic(
@@ -609,31 +655,69 @@ async function readNews(config: Config, deps: Deps, inventory: Inventory, store:
   // Saved before any work, so a failed first run retries these same entries.
   store.save();
 
+  // Refused entries wait until the model answers a later one, or the run ends.
+  // Too many in a row and the run stops with the position still before them.
+  const held: { id: number; key: string; item: Item }[] = [];
+  const commit = async ({ id, key, item }: (typeof held)[number]) => {
+    await deliver(config, deps, item);
+    position.recent = [...position.recent, key].slice(-RECENT);
+    position.lastEntryId = id;
+    store.save();
+  };
+  const release = async () => {
+    while (held.length) await commit(held.shift()!);
+  };
+
   for (const e of entries) {
     if (e.id <= position.lastEntryId) continue; // listed twice
-    const title = clean(stripHtml(e.title), MAX_TITLE);
+    const rawTitle = stripHtml(e.title);
+    const title = clean(rawTitle, MAX_TITLE);
+    const text = stripHtml(e.content).slice(0, MAX_MATCH_TEXT);
     const link = safeUrl(e.url);
-    const key = hash(`${link || e.id}\n${normalise(title)}`);
-    if (!position.recent.includes(key)) {
-      const rawTitle = stripHtml(e.title);
-      const text = stripHtml(e.content).slice(0, MAX_MATCH_TEXT);
-      const extraction = await extract(config.ollama, rawTitle, text, config.maxArticleChars, deps);
-      const fields = extraction ? [extraction.products.join(" , "), extraction.summary] : [];
-      const cves = cvesIn(`${rawTitle} ${text}`);
-      await deliver(config, deps, {
+    // With the content, so a corrected post is read again.
+    const key = hash(`${link || e.id}\n${normalise(title)}\n${hash(text)}`);
+    if (position.recent.includes(key) || held.some((h) => h.key === key)) {
+      // The position must not pass a held entry.
+      if (!held.length) {
+        position.lastEntryId = e.id;
+        store.save();
+      }
+      continue;
+    }
+    const answer = await extract(config.ollama, rawTitle, text, config.maxArticleChars, deps);
+    const extraction = answer === REFUSED ? null : answer;
+    const fields = extraction ? [extraction.products.join(" , "), extraction.summary] : [];
+    const cves = cvesIn(`${rawTitle} ${text}`);
+    const entry = {
+      id: e.id as number,
+      key,
+      item: {
         id: `miniflux-${e.id}`,
-        source: "miniflux",
+        source: "miniflux" as const,
         title,
         link,
         matched: match(inventory, rawTitle, text, ...fields),
         cves: [...new Set([...cves, ...(extraction?.cves ?? [])])].slice(0, MAX_CVES),
         extraction,
-      });
-      position.recent = [...position.recent, key].slice(-RECENT);
+      },
+    };
+    // An entry that has stopped enough runs goes through as unparsed.
+    const givenUp = position.stuck?.id === e.id && position.stuck!.runs >= MAX_STUCK_RUNS;
+    if (answer !== REFUSED || givenUp) {
+      await release();
+      await commit(entry);
+      continue;
     }
-    position.lastEntryId = e.id;
-    store.save();
+    deps.log(`Ollama gave no answer for miniflux-${e.id}, though a test request works`);
+    held.push(entry);
+    if (held.length >= MAX_REFUSED) {
+      const first = held[0].id;
+      position.stuck = { id: first, runs: position.stuck?.id === first ? position.stuck.runs + 1 : 1 };
+      store.save();
+      throw new Error(`Ollama failed on ${MAX_REFUSED} entries in a row`);
+    }
   }
+  await release();
 }
 
 async function readKev(config: Config, deps: Deps, inventory: Inventory, store: Store) {

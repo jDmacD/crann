@@ -164,7 +164,7 @@
           source = lib.mkOption {
             type = lib.types.strMatching "[A-Za-z0-9_-]{1,40}";
             default = "security-news";
-            description = "Events are posted to /event/<source>.";
+            description = "Events are posted to /event/<source>. Not one the relay treats specially.";
           };
         };
 
@@ -260,6 +260,16 @@
           {
             assertion = cfg.inventory.kubeconfig != null || cfg.inventory.products != [ ];
             message = "crann.security-news.inventory needs a kubeconfig or products: nothing would match.";
+          }
+          {
+            # The relay copies patrol titles to its /reports feed.
+            assertion =
+              !lib.elem cfg.relay.source [
+                "patrol"
+                "grafana"
+                "escalation"
+              ];
+            message = "crann.security-news.relay.source must not be patrol, grafana or escalation.";
           }
         ];
 
