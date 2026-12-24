@@ -515,9 +515,9 @@ describe("session paging", () => {
 
   test("getSession returns what names a sender", async () => {
     const f = (async () =>
-      Response.json({ data: { id: "ses_a", agent: "media", parentID: "ses_b" } })) as unknown as typeof fetch;
+      Response.json({ data: { id: "ses_a", agent: "ten-forward", parentID: "ses_b" } })) as unknown as typeof fetch;
     expect(await opencodeClient("http://oc", null, f).getSession!("ses_a")).toEqual({
-      agent: "media",
+      agent: "ten-forward",
       parentID: "ses_b",
       metadata: {},
     });
@@ -529,7 +529,7 @@ describe("feed", () => {
 
   class Sessions extends FakeOpencode {
     details: Record<string, any> = {
-      ses_sub: { agent: "media", parentID: "ses_parent" },
+      ses_sub: { agent: "ten-forward", parentID: "ses_parent" },
       ses_watch: { metadata: { starship: "watch", group: "grafana/x" } },
       ses_patrol: { metadata: { starship: "watch", group: "patrol/media-20261223T1000" } },
       ses_direct: { agent: "captain", metadata: {} },
@@ -705,7 +705,7 @@ describe("feed", () => {
     await call("escalate", { summary: "y", session: bridge }, "ses_watch");
     expect((await feed()).reports.map((e: any) => e.from)).toEqual([
       "watch",
-      "media",
+      "ten-forward",
       "captain",
       "patrol media",
       "captain",
