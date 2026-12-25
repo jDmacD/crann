@@ -894,7 +894,7 @@ export function createRelay(deps: RelayDeps) {
     tools.push({
       name: "crew_usage",
       description:
-        "Read-only token usage of the crew over the last days, per agent and model: messages, sessions, failed messages, input, output, reasoning, cache read and cache write tokens, cache-read share and EUR (USD if no exchange rate is known). Claude is a subscription, so its amount is the API-equivalent value, not money spent; Mistral is money spent. Never add the two. Also the latest Claude cap readings (five_hour, seven_day) with their age and reset time (UTC).",
+        "Read-only token usage of the crew over the last days, per agent and model (patrol-<name> and watch are the scheduled patrols and the alert or event watches): messages, sessions, failed messages, input, output, reasoning, cache read and cache write tokens, cache-read share and EUR (USD if no exchange rate is known). Claude is a subscription, so its amount is the API-equivalent value, not money spent; Mistral is money spent. Never add the two. Also the latest Claude cap readings (five_hour, seven_day) with their age and reset time (UTC).",
       inputSchema: {
         type: "object",
         properties: { days: { type: "integer", minimum: 1, maximum: 31, default: 7 } },

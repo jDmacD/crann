@@ -63,9 +63,11 @@ class Case(unittest.TestCase):
                 "CREATE TABLE session_message (id text PRIMARY KEY, session_id text, type text, seq integer,"
                 " time_created integer, time_updated integer, data text)"
             )
-            c.execute("CREATE TABLE session_v2 (id text PRIMARY KEY, parent_id text, version text, title text)")
-            c.execute("INSERT INTO session_v2 VALUES ('ses_1', NULL, '2.5.1', ?)", (SECRET,))
-            c.execute("INSERT INTO session_v2 VALUES ('ses_2', 'ses_1', '2.5.1', ?)", (SECRET,))
+            c.execute(
+                "CREATE TABLE session_v2 (id text PRIMARY KEY, parent_id text, version text, title text, metadata text)"
+            )
+            c.execute("INSERT INTO session_v2 VALUES ('ses_1', NULL, '2.5.1', ?, NULL)", (SECRET,))
+            c.execute("INSERT INTO session_v2 VALUES ('ses_2', 'ses_1', '2.5.1', ?, NULL)", (SECRET,))
 
     @contextlib.contextmanager
     def connect(self):
@@ -419,6 +421,134 @@ class Report(Case):
     def test_days_are_bounded(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             ou.main(["report", "--days", "32"])
+
+
+class Labels(Case):
+    AFTER = ou.LABELS_SINCE_MS // 1000 + 3600
+
+    def session(self, sid, metadata, parent=None):
+        if isinstance(metadata, dict):
+            metadata = json.dumps(metadata)
+        with self.connect() as c:
+            c.execute("INSERT INTO session_v2 VALUES (?, ?, '2.5.1', ?, ?)", (sid, parent, SECRET, metadata))
+
+    def watch(self, sid, group, parent=None):
+        self.session(sid, {"starship": "watch", "group": group}, parent)
+
+    def message(self, sid, agent="build", at=AFTER):
+        payload = data(agent=agent)
+        if agent is None:
+            del payload["agent"]
+        self.add(f"msg_{sid}", payload, age_s=NOW - at, session=sid)
+
+    def sent(self, now=AFTER + 60):
+        """{session: agent tag} of an export."""
+        out = {}
+        for text in of(self.export(now=now), "opencode_usage"):
+            tags, rest = text.split(" ", 1)
+            sid = rest.split('session_id="')[1].split('"')[0]
+            out[sid] = dict(t.split("=") for t in tags.split(",")[1:])["agent"]
+        return out
+
+    def test_each_patrol(self):
+        names = ("cluster", "media", "backups", "security-news", "a" * 40)
+        for i, name in enumerate(names):
+            self.watch(f"ses_p{i}", f"patrol/{name}-20261225T1830")
+            self.message(f"ses_p{i}")
+        self.watch("ses_seconds", "patrol/cluster-20261225T183059Z")
+        self.message("ses_seconds")
+        got = self.sent()
+        self.assertEqual([got[f"ses_p{i}"] for i in range(len(names))], [f"patrol-{n}" for n in names])
+        self.assertEqual(got["ses_seconds"], "patrol-cluster")
+
+    def test_alerts_bridge_and_other_sessions(self):
+        self.watch("ses_alert", 'grafana/{}:{alertname="x"}')
+        self.watch("ses_event", "homeassistant/patrol/cluster-20261225T1830")
+        self.session("ses_bridge", {"starship": "bridge"})
+        self.session("ses_mine", {})
+        for sid in ("ses_alert", "ses_event", "ses_bridge", "ses_mine"):
+            self.message(sid)
+        self.assertEqual(
+            self.sent(),
+            {"ses_alert": "watch", "ses_event": "watch", "ses_bridge": "build", "ses_mine": "build"},
+        )
+
+    def test_only_the_default_agents_are_replaced(self):
+        for sid, agent in (("ses_w", "watch"), ("ses_none", None), ("ses_switched", "captain")):
+            self.watch(sid, "patrol/media-20261225T1830")
+            self.message(sid, agent)
+        self.watch("ses_child", "patrol/media-20261225T1830", parent="ses_w")
+        self.message("ses_child", "build")
+        self.assertEqual(
+            self.sent(),
+            {"ses_w": "patrol-media", "ses_none": "patrol-media", "ses_switched": "captain", "ses_child": "build"},
+        )
+
+    def test_missing_and_invalid_metadata(self):
+        values = [None, "", "{not json", "[1]", '"watch"', "null", '{"group":"patrol/media"}', b"\xff\x00"]
+        for i, value in enumerate(values):
+            self.session(f"ses_m{i}", value)
+            self.message(f"ses_m{i}")
+        self.message("ses_no_row")
+        got = self.sent()
+        self.assertEqual(len(got), len(values) + 1)
+        self.assertEqual(set(got.values()), {"build"})
+
+    def test_hostile_groups_are_never_emitted(self):
+        groups = [
+            f"patrol/{SECRET} now-20261225T1830",
+            f"patrol/{SECRET},agent=x\ny-20261225T1830",
+            f"patrol/{SECRET * 3}",
+            f"patrol/{SECRET.upper()}",
+            "patrol/media\n",
+            "patrol/",
+            f"grafana/{SECRET}",
+            # Half a surrogate pair, as a cut-off group can hold.
+            f"grafana/{SECRET}\ud83d",
+            None,
+            7,
+            [f"patrol/{SECRET}"],
+            {"patrol": SECRET},
+        ]
+        for i, group in enumerate(groups):
+            self.watch(f"ses_h{i}", group)
+            self.message(f"ses_h{i}")
+        got = self.sent()
+        self.assertEqual(len(got), len(groups))
+        self.assertEqual(set(got.values()), {"watch"})
+        text = "\n".join(self.export(now=self.AFTER + 60))
+        text += json.dumps(ou.report([self.db], PRICES, self.state, 7, self.AFTER + 60, fetch_ecb))
+        self.assertNotIn(SECRET, text)
+        self.assertNotIn(SECRET.upper(), text)
+
+    def test_the_cutoff(self):
+        cutoff = ou.LABELS_SINCE_MS // 1000
+        self.assertEqual(ou._iso(cutoff), "2026-12-25T18:00:00Z")
+        for sid, at in (("ses_before", cutoff - 1), ("ses_at", cutoff)):
+            self.watch(sid, "patrol/media-20261225T1700")
+            self.message(sid, at=at)
+        self.assertEqual(self.sent(now=cutoff + 1), {"ses_before": "build", "ses_at": "patrol-media"})
+
+    def test_resends_across_the_cutoff_are_identical(self):
+        cutoff = ou.LABELS_SINCE_MS // 1000
+        self.watch("ses_p", "patrol/media-20261225T1700")
+        self.message("ses_p", at=cutoff - 60)
+        first = of(self.export(now=cutoff - 30), "opencode_usage")
+        self.assertIn(",agent=build,", first[0])
+        self.assertEqual(of(self.export(now=cutoff + 60), "opencode_usage"), first)
+        # The 6-hourly pass, and a backfill after losing the state.
+        self.assertEqual(of(self.export(now=cutoff + 7 * 3600), "opencode_usage"), first)
+        os.remove(os.path.join(self.state, "state.json"))
+        self.assertEqual(of(self.export(now=cutoff + 86400), "opencode_usage"), first)
+
+    def test_the_report_labels_old_messages(self):
+        self.watch("ses_p", "patrol/media-20261225T0900")
+        self.watch("ses_a", "grafana/x")
+        self.message("ses_p", at=NOW - 3 * 3600)
+        self.message("ses_a", at=NOW - 3600)
+        rows = ou.report([self.db], PRICES, self.state, 1, NOW, fetch_ecb)["rows"]
+        self.assertEqual(sorted(r["agent"] for r in rows), ["patrol-media", "watch"])
+        self.assertEqual(set(self.sent(now=NOW).values()), {"build"})
 
 
 if __name__ == "__main__":
