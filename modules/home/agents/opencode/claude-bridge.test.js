@@ -301,6 +301,176 @@ test("every other request is left as it is", async () => {
   for (const event of [undefined, {}, { messages: "text" }]) hooks.context(event)
 })
 
+const reminders = {
+  captain: {
+    levels: [
+      { tokens: 150000, text: "soon {tokens}" },
+      { tokens: 300000, text: "now {tokens}" },
+    ],
+    repeat: 100000,
+  },
+}
+
+// Loads the plugin with a fake event stream and records what it stores.
+// `send` resolves once the plugin has finished with the event.
+async function watch({ session = { agent: "captain" }, plugin, put } = {}) {
+  const calls = []
+  let pull
+  let waiting = () => {}
+  const stream = {
+    [Symbol.asyncIterator]: () => ({
+      next: () => new Promise((resolve) => ((pull = resolve), waiting())),
+    }),
+  }
+  const hooks = {}
+  plugin ??= create({ contextReminders: reminders })
+  await plugin.setup({
+    location: { directory: "/" },
+    tool: { hook: async (name, callback) => void (hooks[name] = callback) },
+    event: { subscribe: () => stream },
+    session: {
+      hook: async (name, callback) => void (hooks[name] = callback),
+      get: async () => {
+        if (session instanceof Error) throw session
+        return session
+      },
+      instructions: {
+        entry: {
+          put: put ?? (async ({ key, value }) => void calls.push([key, value])),
+          remove: async ({ key }) => void calls.push([key, null]),
+        },
+      },
+    },
+  })
+  const send = (type, data) =>
+    new Promise((resolve) => {
+      waiting = resolve
+      pull({ done: false, value: { type, data: { sessionID: "ses_1", ...data } } })
+    })
+  // Most of it cached, as in a real long session.
+  const step = (size) =>
+    send("session.step.ended", { tokens: { input: 1, output: 9e9, cache: { read: size - 1001, write: 1000 } } })
+  // The reminders stored since the last call: the text's first word and figure.
+  const took = () =>
+    calls.splice(0).map(([key, value]) => {
+      assert.equal(key, "context-size")
+      return value?.replace("System reminder (automatic, not a message from the user): ", "") ?? "removed"
+    })
+  return { hooks, send, step, took, plugin }
+}
+
+test("a reminder per level, then per repeat step, and none between", async () => {
+  const { step, took } = await watch()
+  const sizes = [
+    [149999, []],
+    [150000, ["soon 150,000"]],
+    [150000, []],
+    [299999, []],
+    [300000, ["now 300,000"]],
+    [399999, []],
+    [400000, ["now 400,000"]],
+    [450000, []],
+    [712345, ["now 712,000"]],
+    [712345, []],
+  ]
+  for (const [size, expected] of sizes) {
+    await step(size)
+    assert.deepEqual(took(), expected, `${size}`)
+  }
+})
+
+test("levels passed at once send only the highest", async () => {
+  const { step, took } = await watch()
+  await step(320000)
+  assert.deepEqual(took(), ["now 320,000"])
+})
+
+test("after compaction the levels start over", async () => {
+  const { send, step, took } = await watch()
+  await step(310000)
+  took()
+  await send("session.compaction.ended", {})
+  assert.deepEqual(took(), ["removed"])
+  await step(40000)
+  assert.deepEqual(took(), [])
+  await step(160000)
+  assert.deepEqual(took(), ["soon 160,000"])
+})
+
+test("a small drop repeats nothing; a large one forgets the level", async () => {
+  const { step, took } = await watch()
+  await step(150000)
+  took()
+  await step(140000)
+  await step(151000)
+  assert.deepEqual(took(), [])
+  await step(100000)
+  assert.deepEqual(took(), ["removed"])
+  await step(150000)
+  assert.deepEqual(took(), ["soon 150,000"])
+})
+
+test("only the named agents, only main sessions", async () => {
+  for (const session of [{ agent: "build" }, {}, { agent: "captain", parentID: "ses_0" }]) {
+    const { step, took } = await watch({ session })
+    await step(500000)
+    assert.deepEqual(took(), [], JSON.stringify(session))
+  }
+})
+
+test("the step's agent counts where the session records none", async () => {
+  const { send, step, took } = await watch({ session: {} })
+  await send("session.step.started", { agent: "captain" })
+  await step(150000)
+  assert.deepEqual(took(), ["soon 150,000"])
+})
+
+test("missing token data is skipped", async () => {
+  const { send, step, took } = await watch()
+  for (const tokens of [undefined, {}, { input: 200000 }, { input: 0, cache: { read: 0, write: 0 } }])
+    await send("session.step.ended", { tokens })
+  assert.deepEqual(took(), [])
+  await step(150000)
+  assert.deepEqual(took(), ["soon 150,000"])
+})
+
+test("a failure is logged, and the next step tries again", async () => {
+  const stored = []
+  const put = async ({ value }) => {
+    stored.push(value)
+    if (stored.length === 1) throw new Error("no database")
+  }
+  const { step } = await watch({ put })
+  await step(150000)
+  await step(150000)
+  await step(150000)
+  assert.equal(stored.length, 2)
+  const broken = await watch({ session: new Error("gone") })
+  await broken.step(150000)
+  await broken.step(150000)
+  assert.deepEqual(broken.took(), [])
+})
+
+test("copies of the plugin in other Locations don't repeat a reminder", async () => {
+  const first = await watch()
+  const second = await watch({ plugin: first.plugin })
+  await first.step(150000)
+  await second.step(150000)
+  assert.deepEqual([...first.took(), ...second.took()], ["soon 150,000"])
+})
+
+test("the reminder edits no request and adds no other hook", async () => {
+  const { hooks, step } = await watch()
+  assert.deepEqual(Object.keys(hooks).sort(), ["context", "execute.before"])
+  const messages = [message("user", "go"), message("assistant", "Done."), message("system", "earlier")]
+  const before = JSON.stringify(messages)
+  for (const size of [150000, 300000]) {
+    await step(size)
+    hooks.context({ messages })
+    assert.equal(JSON.stringify(messages), before)
+  }
+})
+
 test("MCP servers are added without replacing the user's", async () => {
   const server = { type: "local", command: ["theirs"] }
   const { mcp } = await load({ mcpServers: { mine: server, other: server } })
