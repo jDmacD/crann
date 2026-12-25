@@ -11,7 +11,8 @@
 # The relay is also the `bridge` MCP server (POST /mcp), registered for
 # OpenCode only: `escalate` (watch → bridge session), `notify_admiral`
 # (push through Home Assistant, with quiet hours and a rate limit) and, with
-# relay.incidents.command, `list_open_incidents` and `log_incident`.
+# relay.incidents.command, `list_open_incidents` and `log_incident`; with
+# relay.usage.command, the read-only `crew_usage`.
 #
 # With relay.reports.tokenFile it also serves GET /reports, a read-only feed
 # for a TV, under that token alone, and adds `post_report`.
@@ -196,6 +197,13 @@
               null;
           retention =
             if cfg.retention.enable then { inherit (cfg.retention) watchHours patrolHours; } else null;
+          usage =
+            if cfg.usage.command != null then
+              {
+                inherit (cfg.usage) command timeoutSeconds;
+              }
+            else
+              null;
           incidents =
             if cfg.incidents.command != null then
               {
@@ -429,6 +437,27 @@
             type = lib.types.ints.positive;
             default = 180;
             description = "Time limit for one run of the incident command.";
+          };
+        };
+
+        usage = {
+          command = lib.mkOption {
+            type = lib.types.nullOr (lib.types.listOf lib.types.str);
+            default = null;
+            example = lib.literalExpression ''[ (lib.getExe crann.packages.''${system}.opencode-usage) "report" ]'';
+            description = ''
+              A token usage report command (argv, run without a shell) behind
+              the bridge's read-only `crew_usage` tool. The relay appends
+              `--days N` (1 to 31) and passes its JSON output on. Watch
+              sessions are not allowed the tool; an agent with no permission
+              rule for `bridge_crew_usage` or `*` is.
+            '';
+          };
+
+          timeoutSeconds = lib.mkOption {
+            type = lib.types.ints.positive;
+            default = 60;
+            description = "Time limit for one run of the usage command.";
           };
         };
 

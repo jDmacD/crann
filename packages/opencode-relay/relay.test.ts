@@ -390,6 +390,65 @@ describe("bridge MCP", () => {
   });
 });
 
+describe("crew_usage", () => {
+  function setup(result = { code: 0, stdout: '{"days":7,"rows":[]}\n', stderr: "" }) {
+    const dir = mkdtempSync(join(tmpdir(), "relay-usage-"));
+    const calls: string[][] = [];
+    const r = createRelay({
+      config: { ...config(join(dir, "state.json")), usage: { command: ["/x/opencode-usage", "report"] } },
+      opencode: new FakeOpencode(),
+      state: new StateStore(join(dir, "state.json")),
+      token: Buffer.from(TOKEN),
+      log: () => {},
+      runner: async (argv) => {
+        calls.push(argv);
+        return result;
+      },
+    });
+    const send = async (method: string, params?: unknown) =>
+      ((await (await r(post("/mcp", { jsonrpc: "2.0", id: 1, method, params }))).json()) as any).result;
+    const call = (args: unknown) => send("tools/call", { name: "crew_usage", arguments: args });
+    return { calls, send, call };
+  }
+
+  test("listed only when configured, as read-only", async () => {
+    const tools = (await setup().send("tools/list")).tools;
+    expect(tools.map((t: any) => t.name)).toEqual(["escalate", "notify_admiral", "crew_usage"]);
+    expect(tools[2].annotations).toEqual({ readOnlyHint: true });
+    const res = (await (
+      await handle(post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "crew_usage", arguments: {} } }))
+    ).json()) as any;
+    expect(res.result.isError).toBe(true);
+  });
+
+  test("runs the report by argv and returns its output", async () => {
+    const { calls, call } = setup();
+    expect((await call({})).content[0].text).toBe('{"days":7,"rows":[]}');
+    await call({ days: 31 });
+    expect(calls).toEqual([
+      ["/x/opencode-usage", "report", "--days", "7"],
+      ["/x/opencode-usage", "report", "--days", "31"],
+    ]);
+  });
+
+  test("days must be a whole number from 1 to 31", async () => {
+    const { calls, call } = setup();
+    for (const days of [0, 32, 1.5, "7", "7; rm -rf /"]) expect((await call({ days })).isError).toBe(true);
+    expect(calls).toHaveLength(0);
+  });
+
+  test("a failed, empty or oversized report is an error, not zero usage", async () => {
+    for (const result of [
+      { code: 1, stdout: "", stderr: "opencode-usage: opencode.db: locked" },
+      { code: 0, stdout: "", stderr: "" },
+      { code: 0, stdout: "x".repeat(50_000), stderr: "" },
+    ]) {
+      const res = await setup(result).call({});
+      expect(res.isError).toBe(true);
+    }
+  });
+});
+
 describe("incident tools", () => {
   function setup(code = 0) {
     const dir = mkdtempSync(join(tmpdir(), "relay-inc-"));
