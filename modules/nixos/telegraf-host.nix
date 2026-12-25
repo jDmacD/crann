@@ -13,17 +13,18 @@
 # DaemonSet's settings; SMART every 5 min (`smart.enable`); failed or inactive
 # services (`systemd_units`); ZFS pool health and ARC/dataset stats
 # (`zfs.enable`); the Hubble port-distribution metric from the node's own
-# Cilium agent (`hubble.enable`); and NVIDIA GPU samples from the host's
-# nvidia-smi (`nvidia.enable`). A host adds its own inputs, or extends
+# Cilium agent (`hubble.enable`); NVIDIA GPU samples from the host's
+# nvidia-smi (`nvidia.enable`); and OpenCode token usage from a user's
+# database (`opencodeUsage.enable`). A host adds its own inputs, or extends
 # these, through `services.telegraf.extraConfig.inputs.<name>` (merged with
-# this module's). Give `inputs.prometheus` and `processors.starlark` as lists:
-# this module uses them, and lists concatenate where attrsets would merge into
-# one table.
+# this module's). Give `inputs.exec`, `inputs.prometheus` and
+# `processors.starlark` as lists: this module uses them, and lists concatenate
+# where attrsets would merge into one table.
 #
 # Secret management isn't this module's concern: `environmentFile` is a plain
 # path holding `PGPASSWORD=...` (sops template, agenix, ...). The rest of the
 # libpq connection is set from the `database` options.
-{ ... }:
+{ withSystem, ... }:
 {
   flake.modules.nixos.telegraf-host =
     {
@@ -37,6 +38,24 @@
       smartctl = "${pkgs.smartmontools}/bin/smartctl";
       nvme = "${pkgs.nvme-cli}/bin/nvme";
       zpool = "${config.boot.zfs.package}/bin/zpool";
+
+      # The one command telegraf may run as the database's owner: sudo matches
+      # the arguments exactly, so it can't be pointed at anything else.
+      usageCommand = [
+        "${cfg.opencodeUsage.package}/bin/opencode-usage"
+        "export"
+      ]
+      ++ lib.concatMap (db: [
+        "--db"
+        db
+      ]) cfg.opencodeUsage.databases;
+      usageExec = [
+        "/run/wrappers/bin/sudo"
+        "-n"
+        "-u"
+        cfg.opencodeUsage.user
+      ]
+      ++ usageCommand;
 
       # Pool health for inputs.exec, as Influx line protocol (table zpool).
       # inputs.zfs only reads per-dataset objset stats on OpenZFS >= 2.1, not
@@ -149,6 +168,39 @@
           type = lib.types.bool;
           default = false;
           description = "ZFS pool health (table zpool), ARC and per-dataset I/O (zfs, zfs_pool).";
+        };
+
+        opencodeUsage = {
+          enable = lib.mkEnableOption ''
+            OpenCode token usage every minute (tables opencode_usage,
+            opencode_cap, opencode_exporter). Telegraf runs the exporter as
+            `user` through one sudo rule; only numbers and identifiers are
+            read from the database, never conversation text'';
+
+          user = lib.mkOption {
+            type = lib.types.str;
+            example = "alice";
+            description = "Who runs OpenCode: the exporter runs as this user.";
+          };
+
+          databases = lib.mkOption {
+            # No spaces or sudoers metacharacters: these go into the sudo rule.
+            type = lib.types.nonEmptyListOf (lib.types.strMatching "/[A-Za-z0-9._/-]+");
+            default = [
+              "${config.users.users.${cfg.opencodeUsage.user}.home}/.local/share/opencode/opencode.db"
+            ];
+            defaultText = lib.literalExpression ''[ "<user's home>/.local/share/opencode/opencode.db" ]'';
+            description = "OpenCode databases, with distinct file names (the `db` tag).";
+          };
+
+          package = lib.mkOption {
+            type = lib.types.package;
+            default = withSystem pkgs.stdenv.hostPlatform.system (
+              { config, ... }: config.packages.opencode-usage
+            );
+            defaultText = lib.literalExpression "crann.packages.\${system}.opencode-usage";
+            description = "The exporter.";
+          };
         };
       };
 
@@ -332,16 +384,29 @@
                 };
               })
               (lib.mkIf cfg.zfs.enable {
-                exec = {
-                  # One argv array per command (a plain string is deprecated since 1.39).
-                  commands = [ [ "${zpoolMetrics}" ] ];
-                  data_format = "influx";
-                  timeout = "10s";
-                };
+                exec = [
+                  {
+                    # One argv array per command (a plain string is deprecated since 1.39).
+                    commands = [ [ "${zpoolMetrics}" ] ];
+                    data_format = "influx";
+                    timeout = "10s";
+                  }
+                ];
                 zfs = {
                   poolMetrics = true;
                   datasetMetrics = true;
                 };
+              })
+              (lib.mkIf cfg.opencodeUsage.enable {
+                exec = [
+                  {
+                    commands = [ usageExec ];
+                    data_format = "influx";
+                    interval = "60s";
+                    # The first run backfills 27 days.
+                    timeout = "50s";
+                  }
+                ];
               })
             ];
           };
@@ -358,21 +423,36 @@
           path = lib.mkIf cfg.smart.enable [ "/run/wrappers" ]; # sudo, for inputs.smart
         };
 
-        # smartctl needs raw device access; allow exactly these two binaries.
-        security.sudo.extraRules = lib.mkIf cfg.smart.enable [
-          {
-            users = [ "telegraf" ];
-            commands =
-              map
-                (command: {
-                  inherit command;
+        security.sudo.extraRules = lib.mkMerge [
+          # smartctl needs raw device access; allow exactly these two binaries.
+          (lib.mkIf cfg.smart.enable [
+            {
+              users = [ "telegraf" ];
+              commands =
+                map
+                  (command: {
+                    inherit command;
+                    options = [ "NOPASSWD" ];
+                  })
+                  [
+                    smartctl
+                    nvme
+                  ];
+            }
+          ])
+          # The usage exporter, as the database's owner, with these arguments only.
+          (lib.mkIf cfg.opencodeUsage.enable [
+            {
+              users = [ "telegraf" ];
+              runAs = cfg.opencodeUsage.user;
+              commands = [
+                {
+                  command = lib.concatStringsSep " " usageCommand;
                   options = [ "NOPASSWD" ];
-                })
-                [
-                  smartctl
-                  nvme
-                ];
-          }
+                }
+              ];
+            }
+          ])
         ];
       };
     };

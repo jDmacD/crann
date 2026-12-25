@@ -15,7 +15,8 @@
 //                       JSON responses): `escalate`, `notify_admiral`, and,
 //                       with `incidents` configured, `list_open_incidents` and
 //                       `log_incident` (an external command, e.g. a vault
-//                       incident script).
+//                       incident script). With `usage` configured, the
+//                       read-only `crew_usage` (token usage report).
 // - GET  /healthz       Liveness, no auth.
 // - GET  /reports       With `reports` configured: a read-only feed of short
 //                       entries and open incidents for a TV screen.
@@ -68,6 +69,7 @@ export interface Config {
   bridge: SessionTemplate;
   notify?: NotifyConfig | null;
   incidents?: IncidentsConfig | null;
+  usage?: UsageConfig | null;
   // Hours after its last activity before a relay-created session is archived.
   retention?: { watchHours: number; patrolHours: number } | null;
   reports?: ReportsConfig | null;
@@ -88,6 +90,15 @@ export interface IncidentsConfig {
   command: string[];
   timeoutSeconds?: number;
 }
+
+// The token usage report (argv, no shell). The relay appends `--days N`; the
+// command prints JSON.
+export interface UsageConfig {
+  command: string[];
+  timeoutSeconds?: number;
+}
+
+const MAX_USAGE = 40_000;
 
 // Push notifications through Home Assistant's REST API.
 export interface NotifyConfig {
@@ -879,6 +890,19 @@ export function createRelay(deps: RelayDeps) {
       } as any,
     );
   }
+  if (config.usage) {
+    tools.push({
+      name: "crew_usage",
+      description:
+        "Read-only token usage of the crew over the last days, per agent and model: messages, sessions, failed messages, input, output, reasoning, cache read and cache write tokens, cache-read share and EUR (USD if no exchange rate is known). Claude is a subscription, so its amount is the API-equivalent value, not money spent; Mistral is money spent. Never add the two. Also the latest Claude cap readings (five_hour, seven_day) with their age and reset time (UTC).",
+      inputSchema: {
+        type: "object",
+        properties: { days: { type: "integer", minimum: 1, maximum: 31, default: 7 } },
+        additionalProperties: false,
+      },
+      annotations: { readOnlyHint: true },
+    } as any);
+  }
   if (config.reports) {
     tools.push({
       name: "post_report",
@@ -970,6 +994,20 @@ export function createRelay(deps: RelayDeps) {
     }
   }
 
+  async function crewUsage(args: Record<string, unknown>): Promise<string> {
+    const cfg = config.usage!;
+    const days = args.days ?? 7;
+    if (typeof days !== "number" || !Number.isInteger(days) || days < 1 || days > 31) {
+      throw new Error("days must be a whole number from 1 to 31");
+    }
+    const r = await runner([...cfg.command, "--days", String(days)], (cfg.timeoutSeconds ?? 60) * 1000);
+    if (r.code !== 0) throw new Error(`usage report exited ${r.code}: ${clean(r.stderr, 300)}`);
+    const out = r.stdout.trim();
+    // Cut JSON would read as complete totals.
+    if (!out || out.length > MAX_USAGE) throw new Error(out ? "usage report too long; ask for fewer days" : "usage report was empty");
+    return out;
+  }
+
   // sessionID comes from the request's _meta, never from the arguments.
   async function callTool(name: string, args: Record<string, unknown>, sessionID?: unknown): Promise<string> {
     if (name === "escalate") {
@@ -1001,6 +1039,7 @@ export function createRelay(deps: RelayDeps) {
     if (config.incidents && name === "list_open_incidents") return (await incidents(["--open"])) || "No open incidents.";
     if (config.incidents && name === "log_incident") return logIncident(args, sessionID);
     if (config.reports && name === "post_report") return postReport(args, sessionID);
+    if (config.usage && name === "crew_usage") return crewUsage(args);
     throw new Error(`unknown tool ${name}`);
   }
 

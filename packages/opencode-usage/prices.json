@@ -1,0 +1,33 @@
+{
+  "comment": "USD per million tokens, from the official pricing pages as of 2026-12-25. An entry applies from effective_from; messages older than a model's first entry use that first entry. Add a new entry (don't edit an old one) when a price changes. Claude cache_write is the 5-minute cache rate. Reasoning tokens are billed at the output rate. mistral-small-2603 has no official cache-read price (not found), so it has none here: Mistral spend is the cost OpenCode recorded, and only list_usd is affected.",
+  "models": {
+    "claude-agent/opus": [
+      { "effective_from": "2026-12-25", "input": 4, "output": 20, "cache_read": 0.2, "cache_write": 5 }
+    ],
+    "claude-agent/sonnet": [
+      { "effective_from": "2026-12-25", "input": 2, "output": 10, "cache_read": 0.1, "cache_write": 2.5 }
+    ],
+    "claude-agent/haiku": [
+      {
+        "effective_from": "2026-12-25",
+        "input": 0.1,
+        "output": 0.5,
+        "cache_read": 0.01,
+        "cache_write": 0.125,
+        "long_context": {
+          "above_prompt_tokens": 100000,
+          "input": 0.5,
+          "output": 2.5,
+          "cache_read": 0.05,
+          "cache_write": 0.625
+        }
+      }
+    ],
+    "mistral/mistral-large-4": [
+      { "effective_from": "2026-12-25", "input": 0.7, "output": 2.1, "cache_read": 0.07 }
+    ],
+    "mistral/mistral-small-2603": [
+      { "effective_from": "2026-12-25", "input": 0.15, "output": 0.6 }
+    ]
+  }
+}
