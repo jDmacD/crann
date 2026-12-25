@@ -7,6 +7,11 @@ JSON summary computed straight from the database.
 The database holds whole conversations. Only the columns and JSON paths named
 in MESSAGES_SQL are ever read: no titles, content or error text.
 
+The relay's watch and patrol sessions run on the server's default agent, so
+their messages are labelled from the session's metadata instead: "watch", or
+"patrol-<name>" for a patrol (see _agent_label). `report` does this for every
+message, `export` only for those created from LABELS_SINCE_MS on.
+
 `export` can't know whether Telegraf delivered its lines: they are lost if
 Telegraf restarts while the database is unreachable. So besides the 15-minute
 overlap of every run, a pass every 6 hours re-sends the last 48 hours. Lines
@@ -19,6 +24,7 @@ import json
 import math
 import os
 import pwd
+import re
 import sqlite3
 import sys
 import time
@@ -40,6 +46,18 @@ BACKFILL_MS = 27 * DAY_MS
 FETCH_TIMEOUT_S = 5
 FETCH_RETRY_S = 900
 BUSY_TIMEOUT_S = 10
+
+# `export` labels messages created from this time on by their relay session;
+# older ones keep the message's own agent. agent is a tag, so re-sending an
+# already sent message under a new label would make a second row, which the
+# rollups would count twice. The exporter with this constant must be deployed
+# before this time: if that is missed, move it past the deployment.
+LABELS_SINCE_MS = int(datetime(2026, 12, 25, 18, tzinfo=timezone.utc).timestamp()) * 1000
+# A message agent that the session label replaces; any other was chosen by hand.
+DEFAULT_AGENTS = (None, "", "build", "watch")
+# The stamp that the patrol timers append to the name (relay.ts, patrolName).
+PATROL_STAMP = re.compile(r"-\d{8}T\d{4,6}Z?\Z", re.ASCII)
+PATROL_NAME = re.compile(r"[a-z0-9-]{1,40}")
 
 BILLING = {"claude-agent": "subscription", "mistral": "payg", "ollama": "local"}
 WINDOWS = ("five_hour", "seven_day")
@@ -65,6 +83,8 @@ SELECT
   m.time_updated AS time_updated,
   s.parent_id AS parent_session_id,
   s.version AS opencode_version,
+  CASE WHEN json_valid(s.metadata) THEN json_extract(s.metadata, '$.starship') END AS session_starship,
+  CASE WHEN json_valid(s.metadata) THEN json_extract(s.metadata, '$.group') END AS session_group,
   json_extract(m.data, '$.agent') AS agent,
   json_extract(m.data, '$.model.id') AS model,
   json_extract(m.data, '$.model.providerID') AS provider,
@@ -108,6 +128,9 @@ def read_messages(path, updated_since, created_since):
         conn = sqlite3.connect(uri, uri=True, timeout=BUSY_TIMEOUT_S)
         try:
             conn.row_factory = sqlite3.Row
+            # The relay cuts a long group mid-character at times; half a
+            # surrogate pair must not stop the whole scan.
+            conn.text_factory = lambda raw: raw.decode("utf-8", "replace")
             conn.execute("PRAGMA query_only = ON")
             rows = conn.execute(MESSAGES_SQL, (updated_since, created_since)).fetchall()
         finally:
@@ -115,6 +138,22 @@ def read_messages(path, updated_since, created_since):
     except sqlite3.Error as err:
         raise UsageError(f"{os.path.basename(path)}: {str(err)[:200]}") from None
     return [m for m in (_message(r) for r in rows) if m is not None]
+
+
+def _agent_label(row):
+    """The agent name by relay session, or None to keep the message's own.
+
+    The group of an alert holds free text: only a well-formed patrol name
+    ever leaves this function.
+    """
+    if row["session_starship"] != "watch" or row["parent_session_id"] or row["agent"] not in DEFAULT_AGENTS:
+        return None
+    group = row["session_group"]
+    if isinstance(group, str) and group.startswith("patrol/"):
+        name = PATROL_STAMP.sub("", group.removeprefix("patrol/"))
+        if PATROL_NAME.fullmatch(name):
+            return f"patrol-{name}"
+    return "watch"
 
 
 def _message(row):
@@ -131,6 +170,7 @@ def _message(row):
         "time_created": int(row["time_created"]),
         "time_updated": int(row["time_updated"]),
         "agent": str(row["agent"] or "unknown"),
+        "label": _agent_label(row) or str(row["agent"] or "unknown"),
         "model": str(row["model"] or "unknown"),
         "provider": provider,
         "billing": BILLING.get(provider, "unknown"),
@@ -339,7 +379,7 @@ def usage_lines(db, m, prices, rate):
         "db": db,
         "provider": m["provider"],
         "model": m["model"],
-        "agent": m["agent"],
+        "agent": m["label"] if m["time_created"] >= LABELS_SINCE_MS else m["agent"],
         "billing": m["billing"],
     }
     yield line("opencode_usage", tags, fields, m["time_created"])
@@ -432,11 +472,11 @@ def report(databases, prices, state_dir, days, now_s, fetch=_fetch):
                     caps[window] = (m["time_created"], cap)
             if m["time_created"] < since:
                 continue
-            key = (m["agent"], m["provider"], m["model"])
+            key = (m["label"], m["provider"], m["model"])
             row = rows.setdefault(
                 key,
                 {
-                    "agent": m["agent"],
+                    "agent": m["label"],
                     "model": f"{m['provider']}/{m['model']}",
                     "billing": m["billing"],
                     "messages": 0,
