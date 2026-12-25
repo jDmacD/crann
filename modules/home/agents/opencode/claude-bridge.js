@@ -6,6 +6,7 @@
 //   path        directories appended to the hooks' PATH
 //   mcpServers  servers in OpenCode's own format; `{file:/path}` in an
 //               environment or header value is replaced by the file's contents
+//   contextReminders  per agent: context sizes at which to remind it (watchContext)
 //
 // Event mapping (https://code.claude.com/docs/en/hooks):
 //   PreToolUse        before each tool call; a deny (or an "ask") blocks the call
@@ -391,7 +392,88 @@ function guardShell(input) {
     )
 }
 
+// Context size reminders, for long sessions of the named agents: every step
+// re-reads the whole context.
+//
+// The reminder is a session instruction entry, so OpenCode appends it to the
+// history once, before its next request, and earlier messages (the prompt
+// cache) stay as they are. Storing it never starts a turn. The size comes from
+// session.step.ended (one step's usage; session.tokens is a running total of
+// them all), so turns that no prompt starts are covered too.
+
+const REMINDER_KEY = "context-size"
+// A level is forgotten only once the context is this far below it, so a size
+// that wobbles around a level doesn't repeat it. Compaction forgets them all.
+const REMINDER_SLACK = 0.9
+
+// How many reminders a context of `size` has earned: one per level reached,
+// then one per further `repeat` above the top level.
+export function reminderRank({ levels, repeat }, size) {
+  const reached = levels.filter((level) => size >= level.tokens).length
+  if (!repeat || !reached || reached < levels.length) return reached
+  return reached + Math.floor((size - Math.max(...levels.map((level) => level.tokens))) / repeat)
+}
+
+function reminderText({ levels }, rank, size) {
+  const sorted = levels.toSorted((a, b) => a.tokens - b.tokens)
+  const figure = (Math.round(size / 1000) * 1000).toLocaleString("en-US")
+  const text = sorted[Math.min(rank, sorted.length) - 1].text.replaceAll("{tokens}", figure)
+  return `System reminder (automatic, not a message from the user): ${text}`
+}
+
+// `sent` and `agents` are shared by every Location's copy of the plugin, which
+// all see every event: whichever gets there first moves `sent` on, and the
+// rest find nothing to do. Both are lost on restart, which costs one repeat.
+function watchContext(ctx, reminders, { sent, agents }, signal) {
+  const handle = async ({ type, data }) => {
+    const { sessionID } = data
+    if (type === "session.step.started") return void agents.set(sessionID, data.agent)
+    const entry = { sessionID, key: REMINDER_KEY }
+    if (type === "session.compaction.ended") {
+      // Compaction moves the entry into the system prompt, stale figure and all.
+      sent.delete(sessionID)
+      return ctx.session.instructions.entry.remove(entry)
+    }
+    const { input, cache } = data.tokens ?? {}
+    const size = (input ?? NaN) + (cache?.read ?? NaN) + (cache?.write ?? NaN)
+    if (!(size > 0)) return
+    const session = await ctx.session.get({ sessionID })
+    const agent = agents.get(sessionID) ?? session.agent
+    if (session.parentID || !Object.hasOwn(reminders, agent)) return
+    const before = sent.get(sessionID) ?? 0
+    const rank = reminderRank(reminders[agent], size)
+    if (rank > before) {
+      sent.set(sessionID, rank)
+      try {
+        await ctx.session.instructions.entry.put({ ...entry, value: reminderText(reminders[agent], rank, size) })
+      } catch (error) {
+        sent.set(sessionID, before) // try again after the next step
+        throw error
+      }
+      return
+    }
+    const kept = reminderRank(reminders[agent], size / REMINDER_SLACK)
+    if (kept >= before) return
+    sent.set(sessionID, kept)
+    await ctx.session.instructions.entry.remove(entry)
+  }
+
+  void (async () => {
+    const types = ["session.step.started", "session.step.ended", "session.compaction.ended"]
+    for await (const event of ctx.event.subscribe({ types, signal })) {
+      try {
+        await handle(event)
+      } catch (error) {
+        log(`context reminder failed: ${error?.message ?? error}`)
+      }
+    }
+  })().catch((error) => {
+    if (!signal.aborted) log(`context reminder stopped: ${error?.message ?? error}`)
+  })
+}
+
 export function create(config) {
+  const reminded = { sent: new Map(), agents: new Map() }
   return {
     id: "claude-bridge",
     async setup(ctx) {
@@ -470,8 +552,11 @@ export function create(config) {
           }
         })
 
-      if (!hooks.Stop) return
       const controller = new AbortController()
+      const reminders = config.contextReminders ?? {}
+      if (Object.keys(reminders).length) watchContext(ctx, reminders, reminded, controller.signal)
+
+      if (!hooks.Stop) return () => controller.abort()
       void (async () => {
         const types = ["session.execution.succeeded", "session.execution.failed"]
         for await (const event of ctx.event.subscribe({ types, signal: controller.signal })) {

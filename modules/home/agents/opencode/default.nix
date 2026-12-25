@@ -93,6 +93,7 @@
         );
         path = map (p: "${p}/bin") agents.hookPackages;
         mcpServers = lib.optionalAttrs cfg.mcpServers.enable mcpServers // cfg.extraMcpServers;
+        inherit (cfg) contextReminders;
       };
 
       bridge =
@@ -255,6 +256,57 @@
           type = lib.types.nullOr lib.types.lines;
           default = null;
           description = "Text only OpenCode gets, after the shared crann.agents.context sections.";
+        };
+
+        contextReminders = lib.mkOption {
+          type = lib.types.attrsOf (
+            lib.types.submodule {
+              options = {
+                levels = lib.mkOption {
+                  type = lib.types.nonEmptyListOf (
+                    lib.types.submodule {
+                      options = {
+                        tokens = lib.mkOption {
+                          type = lib.types.ints.positive;
+                          description = "Context size at which to send `text`.";
+                        };
+                        text = lib.mkOption {
+                          type = lib.types.str;
+                          description = "The reminder; `{tokens}` becomes the current size.";
+                        };
+                      };
+                    }
+                  );
+                  description = "Each is sent once, when the context first reaches it.";
+                };
+                repeat = lib.mkOption {
+                  type = lib.types.nullOr lib.types.ints.positive;
+                  default = null;
+                  description = "Send the top level's text again every this many tokens above it.";
+                };
+              };
+            }
+          );
+          default = { };
+          example = lib.literalExpression ''
+            {
+              build = {
+                levels = [
+                  {
+                    tokens = 150000;
+                    text = "This session's context is about {tokens} tokens.";
+                  }
+                ];
+                repeat = 100000;
+              };
+            }
+          '';
+          description = ''
+            By agent name: reminders about a long session's context size (input
+            plus cache read and write of its latest step), added to the session
+            as an instruction entry. Main sessions only, never subagents. A
+            compaction starts the levels over.
+          '';
         };
 
         extraMcpServers = lib.mkOption {
