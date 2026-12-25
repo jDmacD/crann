@@ -221,6 +221,32 @@ class Export(Case):
         self.add("msg_long", data(), age_s=3600, updated_age_s=-30)
         self.assertEqual(len(of(self.export(now=NOW + 60), "opencode_usage")), 1)
 
+    def test_the_last_48_hours_are_sent_again_every_6_hours(self):
+        self.export()
+        # 40 and 50 hours old at the pass, both updated before the watermark.
+        self.add("msg_40h", data(), age_s=34 * 3600)
+        self.add("msg_50h", data(), age_s=44 * 3600)
+        self.assertEqual(of(self.export(now=NOW + 6 * 3600 - 60), "opencode_usage"), [])
+        # A pass whose lines never got out saves nothing, so it stays due.
+        ou.export([self.db], PRICES, self.state, NOW + 6 * 3600, fetch_ecb)
+        [line] = of(self.export(now=NOW + 6 * 3600), "opencode_usage")
+        self.assertIn('message_id="msg_40h"', line)
+        self.assertEqual(of(self.export(now=NOW + 6 * 3600 + 60), "opencode_usage"), [])
+
+    def test_the_backfill_counts_as_a_pass(self):
+        self.export()
+        self.add("msg_40h", data(), age_s=40 * 3600)
+        self.assertEqual(of(self.export(now=NOW + 60), "opencode_usage"), [])
+
+    def test_a_missing_or_invalid_pass_time_means_due(self):
+        self.add("msg_40h", data(), age_s=40 * 3600)
+        old = {"watermark": NOW_MS - 60_000, "last": {}}
+        path = os.path.join(self.state, "state.json")
+        for extra in ({}, {"resent": None}, {"resent": "x"}, {"resent": True}, {"resent": NOW_MS + ou.DAY_MS}):
+            ou.save_json(path, {os.path.abspath(self.db): {**old, **extra}})
+            self.assertEqual(len(of(self.export(), "opencode_usage")), 1, extra)
+            self.assertEqual(ou.load_json(path)[os.path.abspath(self.db)]["resent"], NOW_MS)
+
     def test_database_errors_exit_non_zero_and_keep_the_watermark(self):
         missing = os.path.join(self.tmp.name, "missing.db")
         ou.save_json(os.path.join(self.state, "rate.json"), {"attempted": 10**11})

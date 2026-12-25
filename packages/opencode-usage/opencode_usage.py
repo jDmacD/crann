@@ -6,6 +6,12 @@ JSON summary computed straight from the database.
 
 The database holds whole conversations. Only the columns and JSON paths named
 in MESSAGES_SQL are ever read: no titles, content or error text.
+
+`export` can't know whether Telegraf delivered its lines: they are lost if
+Telegraf restarts while the database is unreachable. So besides the 15-minute
+overlap of every run, a pass every 6 hours re-sends the last 48 hours. Lines
+older than that pass reaches are not recovered; deleting state.json
+re-sends everything from the last 27 days.
 """
 
 import argparse
@@ -27,6 +33,8 @@ FRANKFURTER_URL = "https://api.frankfurter.dev/v1/latest?base=USD&symbols=EUR"
 MINUTE_MS = 60_000
 DAY_MS = 86_400_000
 OVERLAP_MS = 15 * MINUTE_MS
+RESEND_EVERY_MS = DAY_MS // 4
+RESEND_WINDOW_MS = 2 * DAY_MS
 # The tables keep 30 days; never send anything close to that.
 BACKFILL_MS = 27 * DAY_MS
 FETCH_TIMEOUT_S = 5
@@ -363,6 +371,11 @@ def export(databases, prices, state_dir, now_s, fetch=_fetch):
         watermark = previous.get("watermark")
         oldest = now_ms - BACKFILL_MS
         emit_since = oldest if watermark is None else min(watermark, now_ms - OVERLAP_MS)
+        # Missing, invalid or in the future: due. The backfill counts as one.
+        resent = _number(previous.get("resent"))
+        if watermark is None or resent is None or not 0 <= now_ms - resent < RESEND_EVERY_MS:
+            emit_since = min(emit_since, now_ms - RESEND_WINDOW_MS)
+            resent = now_ms
         # One scan for both: what to send, and the last 24 h for the health line.
         rows = read_messages(path, min(emit_since, now_ms - DAY_MS), oldest)
         last = dict(previous.get("last", {}))
@@ -391,7 +404,7 @@ def export(databases, prices, state_dir, now_s, fetch=_fetch):
             today = datetime.fromtimestamp(now_s, timezone.utc).date()
             health["rate_age_days"] = (today - date.fromisoformat(rate["rate_date"])).days
         out.append(line("opencode_exporter", {"db": db}, health, now_ms))
-        state[key] = {"watermark": now_ms, "last": last}
+        state[key] = {"watermark": now_ms, "resent": resent, "last": last}
     return out, state
 
 
