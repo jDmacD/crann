@@ -26,7 +26,7 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     stylix = {
-      url = "github:nix-community/stylix?rev=cb2396d1b555ba79fe91dcb09b9710e3a9439b60";
+      url = "github:nix-community/stylix?rev=a8619dc492ca595b21330e3b0b0ff2bc6fe1a5a8";
       inputs.nixpkgs.follows = "nixpkgs";
     };
     llm-agents = {
