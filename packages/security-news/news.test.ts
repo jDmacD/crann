@@ -827,7 +827,7 @@ describe("less noise", () => {
   test("general news is demoted, security posts and other feeds are not", async () => {
     const w = new World();
     config.digestOnly = false;
-    config.miniflux.generalFeedHosts = ["home-assistant.io"];
+    config.miniflux.generalFeeds = { "home-assistant.io": "Home Assistant" };
     const ha = "https://www.home-assistant.io/atom.xml";
     const post = (id: number, title: string, content: string, feed = ha) =>
       entry(id, title, content, `https://news.invalid/${id}`, feed);
@@ -860,9 +860,73 @@ describe("less noise", () => {
     await runOnce(config, w.deps);
     const d = digest();
     expect(d).toContain("Entries: 7 · matches: 1");
-    expect(d).toContain("new CVE: 3\n  - <https://news.invalid/2>\n  - <https://news.invalid/3>\n  - <https://news.invalid/7>");
+    const said = "· model summary (untrusted): A flaw.";
+    expect(d).toContain(`new CVE: 3\n${[2, 3, 7].map((id) => `  - <https://news.invalid/${id}> ${said}`).join("\n")}`);
     expect(d.split("### ")).toHaveLength(5); // 1, 4, 5 and 6
     for (const id of [4, 5, 6]) expect(d).toContain(`- link: <https://news.invalid/${id}>`);
+  });
+
+  test("a general-feed post that names something else stays a match", async () => {
+    const w = new World();
+    config.digestOnly = false;
+    config.miniflux.generalFeeds = { "home-assistant.io": "Home Assistant" };
+    const ha = "https://www.home-assistant.io/atom.xml";
+    const post = (id: number, content: string) =>
+      entry(id, `Home Assistant news ${id}`, content, `https://www.openhomefoundation.org/blog/${id}`, ha);
+    w.entries = [post(1, "Now works with nginx."), post(2, "Now works with a proxy."), post(3, "Nicer dashboards.")];
+    let calls = 0;
+    w.model = () => JSON.stringify(answer({ products: ++calls === 2 ? ["nginx"] : [] }));
+    await runOnce(config, w.deps);
+    expect(w.posts.map((p) => p.key)).toEqual(["miniflux-1", "miniflux-2"]);
+    expect(digest()).toContain("general news with no security term: Home Assistant");
+  });
+
+  test("security wording keeps a general-feed post a match", async () => {
+    const w = new World();
+    config.digestOnly = false;
+    config.miniflux.generalFeeds = { "home-assistant.io": "Home Assistant" };
+    const words = [
+      "a heap overflow",
+      "memory corruption",
+      "a use-after-free",
+      "unsafe deserialisation",
+      "a DoS",
+      "arbitrary code",
+      "code execution",
+      "an out-of-bounds read",
+    ];
+    w.entries = words.map((s, n) =>
+      entry(n + 1, `Home Assistant ${n}`, `Fixes ${s}.`, `https://news.invalid/${n}`, "https://home-assistant.io/f"),
+    );
+    await runOnce(config, w.deps);
+    expect(w.posts).toHaveLength(words.length);
+  });
+
+  test("a claim of exploitation turns the MINA title rule off, a CVE doesn't", async () => {
+    const w = new World();
+    config.inventory.products = [{ name: "OpenSSH", aliases: ["sshd"] }];
+    const title = "Apache MINA SSHD: flaw";
+    w.entries = [
+      entry(1, title, "CVE-2026-1111. Restart sshd."),
+      entry(2, title, "CVE-2026-2222. Actively exploited; restart sshd."),
+    ];
+    await runOnce(config, w.deps);
+    expect(items().map((i: any) => i.matched)).toEqual([[], ["OpenSSH"]]);
+  });
+
+  test("a reply without its parent, and entries without links, keep their own", async () => {
+    const w = new World();
+    w.entries = [
+      entry(1, "Re: a lone reply", "Agreed."),
+      entry(2, "same subject", "One feed.", ""),
+      entry(3, "Re: same subject", "Another.", ""),
+    ];
+    await runOnce(config, w.deps);
+    expect(digest().split("\n").filter((l) => l.startsWith("### "))).toEqual([
+      "### Re: a lone reply",
+      "### same subject",
+      "### Re: same subject",
+    ]);
   });
 });
 

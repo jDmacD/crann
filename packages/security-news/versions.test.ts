@@ -46,6 +46,24 @@ describe("the running version against an advisory", () => {
     expect(of(images)).toBeNull();
   });
 
+  test("a distribution build tag is never fixed", () => {
+    expect(tagVersion("12.4ubu2604-ls65")).toBeNull();
+    expect(fixed([":12.4ubu2604-ls65"], vuln("< 2.0.0", "2.0.0"))).toBeNull();
+  });
+
+  // GHSA-4ghv-53cq-7wp3: the range stops short of the patched version.
+  test("a patched version newer than the range's end wins", () => {
+    const core = (tag: string) =>
+      fixedIn(
+        { repo: "home-assistant/core" },
+        "home-assistant",
+        [{ package: "", range: "< 2026.2.2", patched: "2026.2.3" }],
+        [`ghcr.io/home-assistant/home-assistant:${tag}`],
+      );
+    expect(core("2026.2.2")).toBeNull();
+    expect(core("2026.2.3")).toEqual(["home-assistant 2026.2.3"]);
+  });
+
   test("ranges and tags", () => {
     expect(parseRange(">= 1.0.0, < 1.2")).toHaveLength(2);
     expect(parseRange("<=v2.14.3")).toHaveLength(1);

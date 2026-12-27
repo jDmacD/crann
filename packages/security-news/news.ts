@@ -37,6 +37,7 @@ export const KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exp
 
 const MAX_TITLE = 200;
 const MAX_SUMMARY = 400;
+const MAX_REPLY_SUMMARY = 160;
 const MAX_VERSIONS = 200;
 // A mailing-list post can name many of each.
 const MAX_PRODUCTS = 50;
@@ -68,8 +69,9 @@ export interface Config {
     url: string;
     categoryId: number;
     tokenFile: string;
-    // Feeds mostly of general news: see SECURITY_TERM.
-    generalFeedHosts?: string[];
+    // Feeds mostly of general news: the feed's host, without "www.", to the
+    // feed's own product. See SECURITY_TERM.
+    generalFeeds?: Record<string, string>;
   };
   ollama: {
     url: string;
@@ -288,6 +290,12 @@ const DASHES = /[\u2010-\u2015\u2212]/g;
 // The first text is the title. An alias counts only outside a lookalike's
 // name; and under a title about the lookalike, where "SSHD" is short for it,
 // not at all. The product's other names are unaffected.
+//
+// When the raw text claims exploitation the caller passes an empty title,
+// which turns the title rule off. A CVE alone doesn't: every MINA advisory has
+// one. Accepted risk while digestOnly is true, to revisit before it is turned
+// off: a title about MINA, a body about the system's sshd that never says
+// "OpenSSH", and no claim of exploitation.
 export function match(inventory: Inventory, ...texts: string[]): string[] {
   const hay = texts.map(normalise);
   const found = (needle: string) => {
@@ -305,15 +313,20 @@ export function match(inventory: Inventory, ...texts: string[]): string[] {
 
 // ---------- general news ----------
 
-// A post from a general news feed that has none of these names software we run
-// without being security news. Broad on purpose.
+// A post from a general news feed that names only the feed's own product and
+// has none of these is not security news. Broad on purpose. Left out because
+// ordinary release posts would always hit them: patch, fix, bug, crash, issue,
+// update, upgrade, risk, safe, protect, privacy, token, encryption, permission,
+// access and lock.
 const SECURITY_TERM = new RegExp(
   ` (?:${[
     "secur\\w*|insecur\\w*|vulnerab\\w*|exploit\\w*|cves?|ghsa|advisor(?:y|ies)|attack\\w*|malicious|malware",
     "compromis\\w*|breach\\w*|leak\\w*|flaws?|rce|remote code|bypass\\w*|injection|xss|csrf|ssrf|escalation",
     "unauthori[sz]ed|unauthenticated|authentication|phishing|credentials?|passwords?|backdoor\\w*|disclos\\w*",
-    "hijack\\w*|spoof\\w*|traversal|denial of service|ransomware|takeover|exposed?|exposure|tamper\\w*",
+    "hijack\\w*|spoof\\w*|traversal|ransomware|takeover|exposed?|exposure|tamper\\w*",
     "impersonat\\w*|critical|urgent\\w*|(?:zero|0) days?",
+    "overflow\\w*|corrupt\\w*|use after free|deseriali[sz]\\w*|out of bounds|dos|denial",
+    "arbitrary code|arbitrary commands?|code execution",
   ].join("|")}) `,
 );
 
@@ -651,7 +664,9 @@ function renderItem(i: Item): string {
 const REPLY = /^\s*(?:\[[^\]]*\]\s*)*(?:re|aw)\s*:/i;
 const PREFIXES = /^(?:\s*(?:\[[^\]]*\]|(?:re|aw)\s*:))+/i;
 // Shorter than a title, so that "Re: " can't change where it was cut off.
-const subject = (i: Item) => `${host(i.link)}\n${normalise(i.title.replace(PREFIXES, "").slice(0, 150))}`;
+// Without a link nothing says two entries come from one list, so each is alone.
+const subject = (i: Item) =>
+  i.link ? `${host(i.link)}\n${normalise(i.title.replace(PREFIXES, "").slice(0, 150))}` : i.id;
 const arrival = (i: Item) => Number(i.id.replace(/^miniflux-/, ""));
 
 // Replies that add nothing are listed under their thread's first entry. One
@@ -708,9 +723,12 @@ export function renderDigest(date: string, day: Day): string {
   const entry = (i: Item) => {
     const more = replies.get(i.id);
     if (!more) return renderItem(i);
-    const links = more.map((r) => (r.link ? `<${r.link}>` : r.id));
+    const links = more.map((r) => {
+      const said = clean(r.extraction?.summary, MAX_REPLY_SUMMARY);
+      return `  - <${r.link}>${said ? ` · model summary (untrusted): ${md(said)}` : ""}`;
+    });
     const what = `replies in this thread with no match, exploitation claim or new CVE: ${more.length}`;
-    return [renderItem(i), `- ${what}`, ...links.map((l) => `  - ${l}`)].join("\n");
+    return [renderItem(i), `- ${what}`, ...links].join("\n");
   };
   const out = [
     `# Security news ${date} (UTC)`,
@@ -1025,12 +1043,15 @@ async function readNews(config: Config, deps: Deps, inventory: Inventory, store:
     const extraction = answer === REFUSED ? null : answer;
     const fields = extraction ? [extraction.products.join(" , "), extraction.summary] : [];
     const cves = cvesIn(`${rawTitle} ${text}`);
-    const matched = match(inventory, rawTitle, text, ...fields);
     const claimed = claimsExploitation(rawTitle, text);
+    // The empty title turns match()'s title rule off.
+    const matched = match(inventory, ...(claimed ? [""] : []), rawTitle, text, ...fields);
+    // By the subscription's address, not the post's: a feed may link elsewhere.
+    const own = config.miniflux.generalFeeds?.[host(e.feed?.feed_url)];
     // Without a body there is too little to go on.
     const general =
       matched.length > 0 &&
-      (config.miniflux.generalFeedHosts ?? []).includes(host(e.feed?.feed_url)) &&
+      matched.every((p) => p === own) &&
       text !== "" &&
       !SECURITY_TERM.test(normalise(`${rawTitle} ${text}`)) &&
       !cves.length &&

@@ -30,7 +30,7 @@
               url
               categoryId
               tokenFile
-              generalFeedHosts
+              generalFeeds
               ;
           };
           ollama = {
@@ -136,13 +136,17 @@
               Miniflux user used only for this.
             '';
           };
-          generalFeedHosts = lib.mkOption {
-            type = lib.types.listOf lib.types.str;
-            default = [ "home-assistant.io" ];
+          generalFeeds = lib.mkOption {
+            type = lib.types.attrsOf lib.types.str;
+            default = {
+              "home-assistant.io" = "Home Assistant";
+            };
             description = ''
-              Hosts, without "www.", of feeds that are mostly general news. A
-              post from one with no security term, CVE or claim of exploitation
-              is listed under "Other" rather than as a match.
+              Feeds that are mostly general news: the feed URL's host, without
+              "www.", to the feed's own product, as named in the inventory. A
+              post from one that matches only that product, with no security
+              term, CVE or claim of exploitation, is listed under "Other"
+              rather than as a match.
             '';
           };
         };
