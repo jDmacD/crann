@@ -317,13 +317,17 @@ export function match(inventory: Inventory, ...texts: string[]): string[] {
 // has none of these is not security news. Broad on purpose. Left out because
 // ordinary release posts would always hit them: patch, fix, bug, crash, issue,
 // update, upgrade, risk, safe, protect, privacy, token, encryption, permission,
-// access and lock.
+// access and lock. Also, as seen in the Home Assistant feed: secure and
+// securing, expose, and a leak of anything but what is named below (water
+// leak sensors).
+const LEAKABLE = "(?:memory|data|information|credentials?|passwords?|tokens?|secrets?|keys?)";
 const SECURITY_TERM = new RegExp(
   ` (?:${[
-    "secur\\w*|insecur\\w*|vulnerab\\w*|exploit\\w*|cves?|ghsa|advisor(?:y|ies)|attack\\w*|malicious|malware",
-    "compromis\\w*|breach\\w*|leak\\w*|flaws?|rce|remote code|bypass\\w*|injection|xss|csrf|ssrf|escalation",
+    "security|insecur\\w*|vulnerab\\w*|exploit\\w*|cves?|ghsa|advisor(?:y|ies)|attack\\w*|malicious|malware",
+    "compromis\\w*|breach\\w*|flaws?|rce|remote code|bypass\\w*|injection|xss|csrf|ssrf|escalation",
+    `${LEAKABLE} leak(?:s|ed|age|ing)?|leak(?:s|ed|ing)? (?:(?:the|your|a|user) )?${LEAKABLE}`,
     "unauthori[sz]ed|unauthenticated|authentication|phishing|credentials?|passwords?|backdoor\\w*|disclos\\w*",
-    "hijack\\w*|spoof\\w*|traversal|ransomware|takeover|exposed?|exposure|tamper\\w*",
+    "hijack\\w*|spoof\\w*|traversal|ransomware|takeover|exposed|exposure|tamper\\w*",
     "impersonat\\w*|critical|urgent\\w*|(?:zero|0) days?",
     "overflow\\w*|corrupt\\w*|use after free|deseriali[sz]\\w*|out of bounds|dos|denial",
     "arbitrary code|arbitrary commands?|code execution",

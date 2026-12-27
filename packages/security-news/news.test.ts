@@ -902,6 +902,27 @@ describe("less noise", () => {
     expect(w.posts).toHaveLength(words.length);
   });
 
+  test("everyday wording from the Home Assistant feed is not a security term", async () => {
+    const w = new World();
+    config.digestOnly = false;
+    config.miniflux.generalFeeds = { "home-assistant.io": "Home Assistant" };
+    const posts = [
+      "WAGO joins: secure local control.",
+      "Securing a bright future for WLED.",
+      "A water leak sensor. It reports leaks securely.",
+      "Naming things: expose entities to your assistant.",
+      "A security update.",
+      "Fixes a memory leak.",
+      "Leaked credentials.",
+      "An insecure default.",
+    ];
+    w.entries = posts.map((s, n) =>
+      entry(n + 1, `Home Assistant ${n}`, s, `https://news.invalid/${n}`, "https://www.home-assistant.io/atom.xml"),
+    );
+    await runOnce(config, w.deps);
+    expect(w.posts.map((p) => p.key)).toEqual([5, 6, 7, 8].map((id) => `miniflux-${id}`));
+  });
+
   test("a claim of exploitation turns the MINA title rule off, a CVE doesn't", async () => {
     const w = new World();
     config.inventory.products = [{ name: "OpenSSH", aliases: ["sshd"] }];
