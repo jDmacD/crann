@@ -22,8 +22,10 @@ stdenvNoCC.mkDerivation {
       ./main.ts
       ./news.ts
       ./github.ts
+      ./versions.ts
       ./news.test.ts
       ./github.test.ts
+      ./versions.test.ts
     ];
   };
 
@@ -44,7 +46,7 @@ stdenvNoCC.mkDerivation {
   installPhase = ''
     runHook preInstall
     mkdir -p $out/lib/security-news
-    cp main.ts news.ts github.ts $out/lib/security-news/
+    cp main.ts news.ts github.ts versions.ts $out/lib/security-news/
     makeWrapper ${lib.getExe bun} $out/bin/security-news \
       --add-flags "run $out/lib/security-news/main.ts"
     runHook postInstall

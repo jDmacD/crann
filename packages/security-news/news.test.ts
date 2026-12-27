@@ -48,11 +48,12 @@ beforeEach(() => {
   };
 });
 
-const entry = (id: number, title: string, content = "", url = `https://news.invalid/${id}`) => ({
+const entry = (id: number, title: string, content = "", url = `https://news.invalid/${id}`, feed?: string) => ({
   id,
   title,
   content,
   url,
+  ...(feed ? { feed: { feed_url: feed } } : {}),
 });
 
 const answer = (over: Record<string, unknown> = {}) => ({
@@ -760,6 +761,193 @@ describe("advisories", () => {
     const note = "CVE-2026-0002 was already reported by CISA KEV on 2026-03-01";
     expect(w.posts.at(-1).text).toContain(note);
     expect(digest()).toContain(note);
+  });
+});
+
+describe("less noise", () => {
+  const ssh = () => buildInventory([], { products: [{ name: "OpenSSH", aliases: ["sshd"] }], imageRules: {} });
+
+  test("Apache MINA SSHD is not OpenSSH", () => {
+    for (const texts of [
+      ["CVE-2026-1: Apache MINA SSHD: path traversal", "Affects org.apache.sshd:sshd-core. An SSHD server can…"],
+      ["Re: CVE-2026-1: Apache MINA SSHD: path traversal", "sshd-sftp"],
+      ["CVE-2026-2: a flaw", "In sshd‑core of Apache MINA SSHD, see https://mina.apache.org/sshd-project/"],
+      ["Apache", "MINA SSHD"],
+    ]) {
+      expect([texts, match(ssh(), ...texts)]).toEqual([texts, []]);
+    }
+  });
+
+  test("OpenSSH still matches", () => {
+    for (const texts of [
+      ["sshd pre-authentication flaw", "A race in sshd."],
+      ["A flaw in sshd-session", ""],
+      ["sshd core dump on login", ""],
+      ["CVE-2026-1: Apache MINA SSHD: flaw", "OpenSSH has the same one."],
+      ["Flaws in Apache MINA SSHD and sshd", ""],
+      ["Terrapin again", "Apache MINA SSHD and the sshd of most distributions."],
+    ]) {
+      expect([texts, match(ssh(), ...texts)]).toEqual([texts, ["OpenSSH"]]);
+    }
+  });
+
+  const flaw = (n: number, range: string) => ({
+    ...advisory(n),
+    vulnerabilities: [{ package: { name: "miniflux.app/v2" }, vulnerable_version_range: range, patched_versions: "2.3.6" }],
+  });
+
+  const advise = async (w: World, ...found: ReturnType<typeof flaw>[]) => {
+    config.digestOnly = false;
+    config.advisories = { repos: [{ repo: "miniflux/v2", product: "miniflux" }], minIntervalMinutes: 0 };
+    await runOnce(config, w.deps);
+    w.advisories["miniflux/v2"] = found;
+    await runOnce(config, w.deps);
+  };
+
+  test("an advisory already fixed is listed apart and posts nothing", async () => {
+    const w = new World();
+    w.images = ["docker.io/miniflux/miniflux:2.3.7"];
+    await advise(w, flaw(1, ">= 2.2.14, < 2.3.6"), flaw(2, "unknown"));
+    expect(w.posts.map((p) => p.key.slice(0, 19))).toEqual(["ghsa-aaaa-bbbb-0002"]);
+    expect(digest()).toContain("matches: 1");
+    expect(digest()).toContain("## Already fixed in the running version\n\n- Flaw 1 · GHSA-aaaa-bbbb-0001 (low)");
+    expect(digest()).toContain("running miniflux 2.3.7");
+  });
+
+  test("cached images never make an advisory fixed", async () => {
+    const w = new World();
+    w.images = ["docker.io/miniflux/miniflux:2.3.7"];
+    await runOnce(config, w.deps);
+    w.clusterDown = true;
+    await advise(w, flaw(1, "< 2.3.6"));
+    expect(w.posts).toHaveLength(1);
+    expect(digest()).not.toContain("## Already fixed");
+  });
+
+  test("general news is demoted, security posts and other feeds are not", async () => {
+    const w = new World();
+    config.digestOnly = false;
+    config.miniflux.generalFeeds = { "home-assistant.io": "Home Assistant" };
+    const ha = "https://www.home-assistant.io/atom.xml";
+    const post = (id: number, title: string, content: string, feed = ha) =>
+      entry(id, title, content, `https://news.invalid/${id}`, feed);
+    w.entries = [
+      post(1, "Home Assistant 2026.12", "Nicer dashboards."),
+      post(2, "Critical security update in Home Assistant 2026.12.2", "A flaw in orjson."),
+      post(3, "Home Assistant roadmap", "Nicer dashboards.", "https://other.invalid/feed"),
+      post(4, "Home Assistant 2026.12.3", ""),
+      post(5, "Home Assistant 2026.12.4", "Update now, attackers can read your files."),
+    ];
+    await runOnce(config, w.deps);
+    expect(w.posts.map((p) => p.key)).toEqual(["miniflux-2", "miniflux-3", "miniflux-4", "miniflux-5"]);
+    const other = digest().slice(digest().indexOf("## Other"));
+    expect(other).toContain("### Home Assistant 2026.12\n");
+    expect(other).toContain("general news with no security term: Home Assistant");
+  });
+
+  test("replies share their thread's entry unless they add something", async () => {
+    const w = new World();
+    const about = "backdoor in upstream anacron since Dec 2025";
+    w.entries = [
+      entry(1, about, "Details."),
+      entry(2, `Re: ${about}`, "Agreed."),
+      entry(3, `Re: ${about}`, "Thanks."),
+      entry(4, `Re: ${about}`, "This is CVE-2026-4444."),
+      entry(5, `Re: ${about}`, "It is being exploited in the wild."),
+      entry(6, `Re: ${about}`, "Our nginx shipped it."),
+      entry(7, `Re: ${about}`, "Also CVE-2026-4444."),
+    ];
+    await runOnce(config, w.deps);
+    const d = digest();
+    expect(d).toContain("Entries: 7 · matches: 1");
+    const said = "· model summary (untrusted): A flaw.";
+    expect(d).toContain(`new CVE: 3\n${[2, 3, 7].map((id) => `  - <https://news.invalid/${id}> ${said}`).join("\n")}`);
+    expect(d.split("### ")).toHaveLength(5); // 1, 4, 5 and 6
+    for (const id of [4, 5, 6]) expect(d).toContain(`- link: <https://news.invalid/${id}>`);
+  });
+
+  test("a general-feed post that names something else stays a match", async () => {
+    const w = new World();
+    config.digestOnly = false;
+    config.miniflux.generalFeeds = { "home-assistant.io": "Home Assistant" };
+    const ha = "https://www.home-assistant.io/atom.xml";
+    const post = (id: number, content: string) =>
+      entry(id, `Home Assistant news ${id}`, content, `https://www.openhomefoundation.org/blog/${id}`, ha);
+    w.entries = [post(1, "Now works with nginx."), post(2, "Now works with a proxy."), post(3, "Nicer dashboards.")];
+    let calls = 0;
+    w.model = () => JSON.stringify(answer({ products: ++calls === 2 ? ["nginx"] : [] }));
+    await runOnce(config, w.deps);
+    expect(w.posts.map((p) => p.key)).toEqual(["miniflux-1", "miniflux-2"]);
+    expect(digest()).toContain("general news with no security term: Home Assistant");
+  });
+
+  test("security wording keeps a general-feed post a match", async () => {
+    const w = new World();
+    config.digestOnly = false;
+    config.miniflux.generalFeeds = { "home-assistant.io": "Home Assistant" };
+    const words = [
+      "a heap overflow",
+      "memory corruption",
+      "a use-after-free",
+      "unsafe deserialisation",
+      "a DoS",
+      "arbitrary code",
+      "code execution",
+      "an out-of-bounds read",
+    ];
+    w.entries = words.map((s, n) =>
+      entry(n + 1, `Home Assistant ${n}`, `Fixes ${s}.`, `https://news.invalid/${n}`, "https://home-assistant.io/f"),
+    );
+    await runOnce(config, w.deps);
+    expect(w.posts).toHaveLength(words.length);
+  });
+
+  test("everyday wording from the Home Assistant feed is not a security term", async () => {
+    const w = new World();
+    config.digestOnly = false;
+    config.miniflux.generalFeeds = { "home-assistant.io": "Home Assistant" };
+    const posts = [
+      "WAGO joins: secure local control.",
+      "Securing a bright future for WLED.",
+      "A water leak sensor. It reports leaks securely.",
+      "Naming things: expose entities to your assistant.",
+      "A security update.",
+      "Fixes a memory leak.",
+      "Leaked credentials.",
+      "An insecure default.",
+    ];
+    w.entries = posts.map((s, n) =>
+      entry(n + 1, `Home Assistant ${n}`, s, `https://news.invalid/${n}`, "https://www.home-assistant.io/atom.xml"),
+    );
+    await runOnce(config, w.deps);
+    expect(w.posts.map((p) => p.key)).toEqual([5, 6, 7, 8].map((id) => `miniflux-${id}`));
+  });
+
+  test("a claim of exploitation turns the MINA title rule off, a CVE doesn't", async () => {
+    const w = new World();
+    config.inventory.products = [{ name: "OpenSSH", aliases: ["sshd"] }];
+    const title = "Apache MINA SSHD: flaw";
+    w.entries = [
+      entry(1, title, "CVE-2026-1111. Restart sshd."),
+      entry(2, title, "CVE-2026-2222. Actively exploited; restart sshd."),
+    ];
+    await runOnce(config, w.deps);
+    expect(items().map((i: any) => i.matched)).toEqual([[], ["OpenSSH"]]);
+  });
+
+  test("a reply without its parent, and entries without links, keep their own", async () => {
+    const w = new World();
+    w.entries = [
+      entry(1, "Re: a lone reply", "Agreed."),
+      entry(2, "same subject", "One feed.", ""),
+      entry(3, "Re: same subject", "Another.", ""),
+    ];
+    await runOnce(config, w.deps);
+    expect(digest().split("\n").filter((l) => l.startsWith("### "))).toEqual([
+      "### Re: a lone reply",
+      "### same subject",
+      "### Re: same subject",
+    ]);
   });
 });
 
