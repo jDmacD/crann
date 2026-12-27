@@ -31,6 +31,7 @@
               categoryId
               tokenFile
               generalFeeds
+              quietDays
               ;
           };
           ollama = {
@@ -48,7 +49,7 @@
             kubectl = lib.getExe' cfg.inventory.kubectlPackage "kubectl";
             inherit (cfg.inventory) kubeconfig products imageRules;
           };
-          kev = if cfg.kev.enable then { inherit (cfg.kev) url; } else null;
+          kev = if cfg.kev.enable then { inherit (cfg.kev) url maxAgeDays; } else null;
           advisories =
             if cfg.advisories.repos == [ ] then
               null
@@ -147,6 +148,14 @@
               post from one that matches only that product, with no security
               term, CVE or claim of exploitation, is listed under "Other"
               rather than as a match.
+            '';
+          };
+          quietDays = lib.mkOption {
+            type = lib.types.ints.positive;
+            default = 30;
+            description = ''
+              The digest's feed health line names a feed whose newest entry is
+              older than this.
             '';
           };
         };
@@ -355,6 +364,14 @@
             type = lib.types.str;
             default = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json";
             description = "The KEV JSON feed.";
+          };
+          maxAgeDays = lib.mkOption {
+            type = lib.types.ints.positive;
+            default = 10;
+            description = ''
+              The digest's feed health line flags a list released longer ago
+              than this.
+            '';
           };
         };
       };

@@ -87,6 +87,13 @@ class World {
   // Overrides GitHub's answer for a repository; may throw.
   github: (repo: string) => Response | undefined = () => undefined;
   githubCalls: { repo: string; auth?: string }[] = [];
+  feeds: Record<string, unknown>[] = [{ id: 1, title: "News" }];
+  // Each feed's newest entry's date; null: it has no entries.
+  newest: Record<number, string | null> = {};
+  feedsDown = false;
+  brokenFeeds: number[] = []; // whose entries call fails
+  kevDown = false;
+  released: string | undefined = "2026-02-27T18:00:00.000Z";
 
   deps: Deps = {
     now: () => new Date(this.time),
@@ -99,6 +106,18 @@ class World {
       const url = new URL(String(input));
       if (url.host === "miniflux.invalid") {
         expect(init.headers["x-auth-token"]).toBe(TOKEN);
+        if (url.pathname === "/v1/categories/7/feeds") {
+          if (this.feedsDown) return new Response(`echo ${TOKEN}`, { status: 500 });
+          return Response.json(this.feeds);
+        }
+        const feed = /^\/v1\/feeds\/(\d+)\/entries$/.exec(url.pathname);
+        if (feed) {
+          expect(url.search).toBe("?order=published_at&direction=desc&limit=1");
+          const id = Number(feed[1]);
+          if (this.brokenFeeds.includes(id)) return new Response("error", { status: 500 });
+          const date = id in this.newest ? this.newest[id] : "2026-02-28T12:00:00Z";
+          return Response.json({ entries: date === null ? [] : [{ published_at: date }] });
+        }
         expect(url.pathname).toBe("/v1/categories/7/entries");
         expect(url.searchParams.get("order")).toBe("id");
         this.queries.push(url.searchParams);
@@ -123,7 +142,10 @@ class World {
         this.posts.push({ path: url.pathname, ...JSON.parse(init.body) });
         return Response.json({ session: "ses_1" });
       }
-      if (url.host === "kev.invalid") return Response.json({ vulnerabilities: this.kev });
+      if (url.host === "kev.invalid") {
+        if (this.kevDown) return new Response("error", { status: 500 });
+        return Response.json({ dateReleased: this.released, vulnerabilities: this.kev });
+      }
       if (url.host === "api.github.com") {
         expect(init.redirect).toBe("manual");
         const [, , owner, name, rest] = url.pathname.split("/");
@@ -1048,5 +1070,103 @@ describe("pending updates", () => {
     const everything = [...w.logs, JSON.stringify(w.posts), digest(), JSON.stringify(state())].join("\n");
     expect(everything).not.toContain("ghp_SECRET");
     expect(w.logs.join("\n")).toContain("***");
+  });
+});
+
+describe("feed health", () => {
+  const health = () => digest().split("\n").filter((l) => l.startsWith("- Feed health:"));
+
+  test("all healthy is one line, with no news", async () => {
+    const w = new World();
+    config.kev = { url: "http://kev.invalid/kev.json" };
+    w.kev = [{ cveID: "CVE-2020-0001" }];
+    expect(await runOnce(config, w.deps)).toBe(true);
+    await runOnce(config, w.deps);
+    expect(health()).toEqual(["- Feed health: ok (1 feed)."]);
+    expect(digest()).toContain("Entries: 0");
+    expect(w.chats).toHaveLength(0);
+  });
+
+  test("disabled, erroring, quiet and empty feeds are named", async () => {
+    const w = new World();
+    w.feeds = [
+      { id: 1, title: "Off", disabled: true },
+      { id: 2, title: "Broken", parsing_error_count: 3, parsing_error_message: "<b>bad</b>\n[x](y)" },
+      { id: 3, title: "Old" },
+      { id: 4, title: "Empty" },
+      { id: 5, title: "Fine" },
+    ];
+    w.newest = { 3: "2026-01-01T12:00:00Z", 4: null, 5: "2026-01-30T12:00:00Z" };
+    expect(await runOnce(config, w.deps)).toBe(true);
+    expect(health()).toEqual([
+      "- Feed health: Off: disabled; Broken: failing (3 errors: bad \\[x\\](y)); Old: quiet for 59 days; " +
+        "Empty: no entries.",
+    ]);
+  });
+
+  test("the quiet threshold is a setting", async () => {
+    const w = new World();
+    config.miniflux.quietDays = 1;
+    w.newest = { 1: "2026-02-27T12:00:00Z" };
+    await runOnce(config, w.deps);
+    expect(health()).toEqual(["- Feed health: News: quiet for 2 days."]);
+  });
+
+  test("an old or missing KEV release date is flagged", async () => {
+    const w = new World();
+    config.kev = { url: "http://kev.invalid/kev.json" };
+    w.kev = [{ cveID: "CVE-2020-0001" }];
+    const after = async (released?: string) => {
+      w.released = released;
+      await runOnce(config, w.deps);
+      return health();
+    };
+    expect(await after("2026-02-19T12:00:00Z")).toEqual(["- Feed health: ok (1 feed)."]);
+    expect(await after("2026-02-18T12:00:00Z")).toEqual(["- Feed health: KEV list last released 11 days ago."]);
+    const missing = ["- Feed health: KEV list could not be read, or has no readable release date."];
+    expect(await after("soon")).toEqual(missing);
+    expect(await after()).toEqual(missing);
+  });
+
+  test("a failed KEV read is not passed on an earlier date", async () => {
+    const w = new World();
+    config.kev = { url: "http://kev.invalid/kev.json" };
+    w.kev = [{ cveID: "CVE-2020-0001" }];
+    expect(await runOnce(config, w.deps)).toBe(true);
+    const { seen } = state().kev;
+    w.kevDown = true;
+    expect(await runOnce(config, w.deps)).toBe(false);
+    expect(health()).toEqual(["- Feed health: KEV list could not be read, or has no readable release date."]);
+    expect(state().kev).toEqual({ seen });
+    w.kevDown = false;
+    expect(await runOnce(config, w.deps)).toBe(true);
+    expect(health()).toEqual(["- Feed health: ok (1 feed)."]);
+  });
+
+  test("one feed's failed check hides nothing about the others", async () => {
+    const w = new World();
+    w.feeds = [
+      { id: 1, title: "Broken" },
+      { id: 2, title: "Old" },
+    ];
+    w.brokenFeeds = [1];
+    w.newest = { 2: "2026-01-01T12:00:00Z" };
+    expect(await runOnce(config, w.deps)).toBe(true);
+    expect(health()).toEqual(["- Feed health: Broken: check failed; Old: quiet for 59 days."]);
+    expect(w.logs.join("\n")).toContain("feed 1 failed: Miniflux answered 500");
+  });
+
+  test("a failed check is said, and stops nothing", async () => {
+    const w = new World();
+    w.feedsDown = true;
+    w.entries = [entry(1, "nginx flaw")];
+    expect(await runOnce(config, w.deps)).toBe(true);
+    expect(health()).toEqual(["- Feed health: the feed check failed (see the journal)."]);
+    expect(digest()).toContain("matched: nginx");
+    expect(w.logs.join("\n")).toContain("feed health check failed: Miniflux answered 500");
+    expect(w.logs.join("\n") + digest()).not.toContain(TOKEN);
+    w.feedsDown = false;
+    await runOnce(config, w.deps);
+    expect(health()).toEqual(["- Feed health: ok (1 feed)."]);
   });
 });
