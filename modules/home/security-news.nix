@@ -25,7 +25,14 @@
             maxEntries
             maxArticleChars
             ;
-          miniflux = { inherit (cfg.miniflux) url categoryId tokenFile; };
+          miniflux = {
+            inherit (cfg.miniflux)
+              url
+              categoryId
+              tokenFile
+              generalFeedHosts
+              ;
+          };
           ollama = {
             inherit (cfg.ollama)
               url
@@ -127,6 +134,15 @@
               File holding a Miniflux API key. Keys have no scopes: one has its
               user's full access, so create it for a dedicated non-admin
               Miniflux user used only for this.
+            '';
+          };
+          generalFeedHosts = lib.mkOption {
+            type = lib.types.listOf lib.types.str;
+            default = [ "home-assistant.io" ];
+            description = ''
+              Hosts, without "www.", of feeds that are mostly general news. A
+              post from one with no security term, CVE or claim of exploitation
+              is listed under "Other" rather than as a match.
             '';
           };
         };

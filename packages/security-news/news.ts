@@ -31,6 +31,7 @@ import {
   listAdvisories,
   readDashboard,
 } from "./github.ts";
+import { fixedIn } from "./versions.ts";
 
 export const KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json";
 
@@ -63,7 +64,13 @@ export interface Config {
   digestOnly?: boolean; // default true
   maxEntries: number;
   maxArticleChars: number;
-  miniflux: { url: string; categoryId: number; tokenFile: string };
+  miniflux: {
+    url: string;
+    categoryId: number;
+    tokenFile: string;
+    // Feeds mostly of general news: see SECURITY_TERM.
+    generalFeedHosts?: string[];
+  };
   ollama: {
     url: string;
     model: string;
@@ -222,6 +229,8 @@ export interface Term {
 export interface Inventory {
   terms: Term[];
   unmatched: string[]; // generic image names with no rule
+  // As just read from the cluster; empty when only a cached list is to hand.
+  images: string[];
 }
 
 // "cert-manager" is also written "certmanager".
@@ -258,14 +267,63 @@ export function buildInventory(images: string[], cfg: Config["inventory"]): Inve
   return {
     terms: [...products].flatMap(([product, set]) => [...set].map((needle) => ({ product, needle }))),
     unmatched: [...unmatched].sort(),
+    images,
   };
 }
 
+// Aliases that are also part of another product's name. `names` is that
+// product, `parts` its components and addresses.
+const LOOKALIKES: Record<string, { names: RegExp; parts: RegExp }> = {
+  // Apache MINA SSHD, a Java library. OpenSSH's own sshd-session and sshd-auth
+  // are not listed.
+  " sshd ": {
+    names: /\b(?:apache[\s-]+)?mina[\s-]+sshd\b|\bapache[\s-]+sshd\b/gi,
+    parts:
+      /\borg\.apache\.sshd\b|\bmina\.apache\.org\/sshd[\w-]*|\bsshd-(?:cli|common|contrib|core|git|ldap|mina|netty|openpgp|osgi|project|putty|scp|sftp|spring-sftp)\b/gi,
+  },
+};
+
+const DASHES = /[\u2010-\u2015\u2212]/g;
+
+// The first text is the title. An alias counts only outside a lookalike's
+// name; and under a title about the lookalike, where "SSHD" is short for it,
+// not at all. The product's other names are unaffected.
 export function match(inventory: Inventory, ...texts: string[]): string[] {
   const hay = texts.map(normalise);
-  const hits = inventory.terms.filter((t) => hay.some((h) => h.includes(t.needle))).map((t) => t.product);
+  const found = (needle: string) => {
+    const other = LOOKALIKES[needle];
+    if (!other) return hay.some((h) => h.includes(needle));
+    const plain = texts.map((t) => t.replace(DASHES, "-"));
+    const without = plain.map((t) => normalise(t.replace(other.names, " , ").replace(other.parts, " , ")));
+    const title = plain[0] ?? "";
+    if (title.search(other.names) >= 0 && !without[0].includes(needle)) return false;
+    return without.some((h) => h.includes(needle));
+  };
+  const hits = inventory.terms.filter((t) => found(t.needle)).map((t) => t.product);
   return [...new Set(hits)].sort();
 }
+
+// ---------- general news ----------
+
+// A post from a general news feed that has none of these names software we run
+// without being security news. Broad on purpose.
+const SECURITY_TERM = new RegExp(
+  ` (?:${[
+    "secur\\w*|insecur\\w*|vulnerab\\w*|exploit\\w*|cves?|ghsa|advisor(?:y|ies)|attack\\w*|malicious|malware",
+    "compromis\\w*|breach\\w*|leak\\w*|flaws?|rce|remote code|bypass\\w*|injection|xss|csrf|ssrf|escalation",
+    "unauthori[sz]ed|unauthenticated|authentication|phishing|credentials?|passwords?|backdoor\\w*|disclos\\w*",
+    "hijack\\w*|spoof\\w*|traversal|denial of service|ransomware|takeover|exposed?|exposure|tamper\\w*",
+    "impersonat\\w*|critical|urgent\\w*|(?:zero|0) days?",
+  ].join("|")}) `,
+);
+
+const host = (url: unknown) => {
+  try {
+    return new URL(String(url)).hostname.replace(/^www\./, "");
+  } catch {
+    return "";
+  }
+};
 
 // ---------- claims of exploitation ----------
 
@@ -513,7 +571,12 @@ export interface Item {
   advisory?: AdvisoryFacts;
   also?: string[]; // CVEs another source reported first
   updates?: string[]; // from Renovate's dashboards
+  // Either of these lists a matched item apart and posts no event.
+  fixed?: string[]; // the running versions, all outside the vulnerable ranges
+  general?: boolean; // from a general news feed, with no security term
 }
+
+const isMatch = (i: Item) => i.matched.length > 0 && !i.fixed && !i.general;
 
 export interface AdvisoryFacts {
   from: string; // the repository or package asked about
@@ -564,7 +627,10 @@ const md = (s: string) => s.replace(/[\\`*_[\]<>#|!]/g, "\\$&");
 function renderItem(i: Item): string {
   const lines = [`### ${md(i.title) || i.id}`, "", ...exploitation(i).map((l) => `- ${l}`)];
   if (i.link) lines.push(`- link: <${i.link}>`);
-  if (i.matched.length) lines.push(`- matched: ${md(i.matched.join(", "))}`);
+  if (i.matched.length) {
+    const label = i.general ? "names what we run, but is general news with no security term" : "matched";
+    lines.push(`- ${label}: ${md(i.matched.join(", "))}`);
+  }
   if (i.cves.length) lines.push(`- CVEs: ${i.cves.join(", ")}`);
   if (i.advisory) lines.push(...advisoryLines(i.advisory, md).map((l) => `- ${l}`));
   for (const a of i.also ?? []) lines.push(`- ${md(a)}`);
@@ -580,18 +646,81 @@ function renderItem(i: Item): string {
   return lines.join("\n");
 }
 
+// ---------- mailing list threads ----------
+
+const REPLY = /^\s*(?:\[[^\]]*\]\s*)*(?:re|aw)\s*:/i;
+const PREFIXES = /^(?:\s*(?:\[[^\]]*\]|(?:re|aw)\s*:))+/i;
+// Shorter than a title, so that "Re: " can't change where it was cut off.
+const subject = (i: Item) => `${host(i.link)}\n${normalise(i.title.replace(PREFIXES, "").slice(0, 150))}`;
+const arrival = (i: Item) => Number(i.id.replace(/^miniflux-/, ""));
+
+// Replies that add nothing are listed under their thread's first entry. One
+// that matches, claims exploitation or brings a new CVE keeps its own.
+function threads(items: Item[]) {
+  const bySubject = new Map<string, Item[]>();
+  for (const i of items.filter((i) => i.source === "miniflux")) {
+    bySubject.set(subject(i), [...(bySubject.get(subject(i)) ?? []), i]);
+  }
+  const replies = new Map<string, Item[]>(); // by the first entry's id
+  const folded = new Set<string>();
+  for (const thread of bySubject.values()) {
+    thread.sort((a, b) => arrival(a) - arrival(b));
+    const first = thread.find((i) => !REPLY.test(i.title)) ?? thread[0];
+    const shown = new Set(first.cves);
+    for (const i of thread) {
+      if (i === first) continue;
+      const own =
+        !REPLY.test(i.title) ||
+        isMatch(i) ||
+        i.claimed ||
+        i.extraction?.exploited === "yes" ||
+        i.cves.some((c) => !shown.has(c));
+      if (own) {
+        for (const c of i.cves) shown.add(c);
+        continue;
+      }
+      folded.add(i.id);
+      replies.set(first.id, [...(replies.get(first.id) ?? []), i]);
+    }
+  }
+  return { replies, folded };
+}
+
+function renderFixed(i: Item): string {
+  const parts = [
+    md(i.title) || i.id,
+    ...(i.advisory ? [`${i.advisory.ghsa} (${i.advisory.severity}${i.advisory.withdrawn ? ", WITHDRAWN" : ""})`] : []),
+    ...i.cves,
+    `running ${md((i.fixed ?? []).join(", "))}`,
+    ...(i.claimed ? ["exploitation claimed in the text"] : []),
+    ...(i.also ?? []).map(md),
+    ...(i.link ? [`<${i.link}>`] : []),
+  ];
+  return `- ${parts.join(" · ")}`;
+}
+
 export function renderDigest(date: string, day: Day): string {
-  const matches = day.items.filter((i) => i.matched.length);
-  const rest = day.items.filter((i) => !i.matched.length);
+  const { replies, folded } = threads(day.items);
+  const matches = day.items.filter(isMatch);
+  const fixed = day.items.filter((i) => i.fixed);
+  const rest = day.items.filter((i) => !isMatch(i) && !i.fixed && !folded.has(i.id));
   const unparsed = day.items.filter((i) => i.extraction === null).length;
+  const entry = (i: Item) => {
+    const more = replies.get(i.id);
+    if (!more) return renderItem(i);
+    const links = more.map((r) => (r.link ? `<${r.link}>` : r.id));
+    const what = `replies in this thread with no match, exploitation claim or new CVE: ${more.length}`;
+    return [renderItem(i), `- ${what}`, ...links.map((l) => `  - ${l}`)].join("\n");
+  };
   const out = [
     `# Security news ${date} (UTC)`,
     "",
     `Entries: ${day.items.length} · matches: ${matches.length} · unparsed: ${unparsed}`,
   ];
   if (day.notes.length) out.push("", ...day.notes.map((n) => `- ${md(n)}`));
-  if (matches.length) out.push("", "## Matches", "", matches.map(renderItem).join("\n\n"));
-  if (rest.length) out.push("", "## Other", "", rest.map(renderItem).join("\n\n"));
+  if (matches.length) out.push("", "## Matches", "", matches.map(entry).join("\n\n"));
+  if (fixed.length) out.push("", "## Already fixed in the running version", "", ...fixed.map(renderFixed));
+  if (rest.length) out.push("", "## Other", "", rest.map(entry).join("\n\n"));
   return `${out.join("\n")}\n`;
 }
 
@@ -727,7 +856,7 @@ async function deliver(
 ) {
   const item: Item = { ...found };
   if (item.source !== "miniflux") item.also = alreadyReported(state, item);
-  if (item.matched.length) item.updates = await updates(item.matched);
+  if (isMatch(item)) item.updates = await updates(item.matched);
   await send(config, deps, item);
   remember(state, item, deps.now());
 }
@@ -736,7 +865,7 @@ async function send(config: Config, deps: Deps, item: Item) {
   digest(config.stateDir, deps.now(), (d) => {
     d.items = [...d.items.filter((i) => i.id !== item.id), item];
   });
-  if (config.digestOnly !== false || !item.matched.length) return;
+  if (config.digestOnly !== false || !isMatch(item)) return;
   const relay = config.relay!;
   const token = relay.tokenFile ? readToken(relay.tokenFile) : null;
   const res = await deps.fetch(`${relay.url.replace(/\/+$/, "")}/event/${relay.source}`, {
@@ -766,6 +895,7 @@ export function podImages(json: string): string[] {
 async function loadInventory(config: Config, deps: Deps): Promise<Inventory> {
   const cfg = config.inventory;
   let images: string[] = [];
+  let cached = false;
   if (cfg.kubeconfig) {
     const cache = join(config.stateDir, "images.json");
     try {
@@ -791,9 +921,13 @@ async function loadInventory(config: Config, deps: Deps): Promise<Inventory> {
       deps.log(`inventory: ${(err as Error).message}; using the cached images`);
       note(config.stateDir, deps.now(), "The cluster could not be read; matched against cached images.");
       images = last;
+      cached = true;
     }
   }
   const inventory = buildInventory(images, cfg);
+  // What ran then may not be what runs now: matching can use it, but not
+  // calling anything fixed.
+  if (cached) inventory.images = [];
   const { unmatched } = inventory;
   if (unmatched.length) {
     const prefix = "Generic image names without a rule (not matched)";
@@ -891,6 +1025,17 @@ async function readNews(config: Config, deps: Deps, inventory: Inventory, store:
     const extraction = answer === REFUSED ? null : answer;
     const fields = extraction ? [extraction.products.join(" , "), extraction.summary] : [];
     const cves = cvesIn(`${rawTitle} ${text}`);
+    const matched = match(inventory, rawTitle, text, ...fields);
+    const claimed = claimsExploitation(rawTitle, text);
+    // Without a body there is too little to go on.
+    const general =
+      matched.length > 0 &&
+      (config.miniflux.generalFeedHosts ?? []).includes(host(e.feed?.feed_url)) &&
+      text !== "" &&
+      !SECURITY_TERM.test(normalise(`${rawTitle} ${text}`)) &&
+      !cves.length &&
+      !claimed &&
+      extraction?.exploited !== "yes";
     const entry = {
       id: e.id as number,
       key,
@@ -899,10 +1044,11 @@ async function readNews(config: Config, deps: Deps, inventory: Inventory, store:
         source: "miniflux" as const,
         title,
         link,
-        matched: match(inventory, rawTitle, text, ...fields),
+        matched,
         cves: [...new Set([...cves, ...(extraction?.cves ?? [])])].slice(0, MAX_CVES),
-        claimed: claimsExploitation(rawTitle, text),
+        claimed,
         extraction,
+        ...(general ? { general } : {}),
       },
     };
     // An entry that has stopped enough runs goes through as unparsed.
@@ -987,8 +1133,10 @@ function advisoryItem(source: AdvisorySource, product: string, a: Advisory, chan
 }
 
 // No model: an advisory belongs to its configured product.
-async function readAdvisories(config: Config, deps: Deps, _inventory: Inventory, store: Store) {
+async function readAdvisories(config: Config, deps: Deps, inventory: Inventory, store: Store) {
   const cfg = config.advisories!;
+  // A configured product runs outside the cluster too, at a version unknown here.
+  const elsewhere = new Set(config.inventory.products.map((p) => p.name.toLowerCase()));
   const state = (store.state.advisories ??= { repos: {} });
   const now = deps.now().getTime();
   if ((state.blockedUntil ?? 0) > now) {
@@ -1028,7 +1176,11 @@ async function readAdvisories(config: Config, deps: Deps, _inventory: Inventory,
         // Oldest update first.
         const changed = r.advisories.filter((a) => known.seen[a.ghsa] !== fingerprint(a)).reverse();
         for (const a of changed.slice(0, config.maxEntries)) {
-          await store.deliver(advisoryItem(source, product, a, a.ghsa in known.seen ? "changed" : "new"));
+          const item = advisoryItem(source, product, a, a.ghsa in known.seen ? "changed" : "new");
+          const fixed = elsewhere.has(product.toLowerCase())
+            ? null
+            : fixedIn(source, product, a.vulnerabilities, inventory.images);
+          await store.deliver(fixed ? { ...item, fixed } : item);
           known.seen[a.ghsa] = fingerprint(a);
           store.save();
         }
