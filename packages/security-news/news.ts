@@ -563,7 +563,7 @@ export interface State {
     // The entry a run last stopped at because Ollama kept refusing.
     stuck?: { id: number; runs: number };
   };
-  // released: the list's own dateReleased, as last read.
+  // released: the list's own dateReleased; absent if the last read failed.
   kev?: { seen: string[]; released?: string };
   advisories?: {
     blockedUntil?: number; // GitHub's rate limit
@@ -1002,7 +1002,7 @@ async function feedHealth(config: Config, deps: Deps, state: State): Promise<str
 
   if (config.kev) {
     const days = age(state.kev?.released);
-    if (Number.isNaN(days)) problems.push("KEV release date missing or unreadable");
+    if (Number.isNaN(days)) problems.push("KEV list could not be read, or has no readable release date");
     else if (days > (config.kev.maxAgeDays ?? 10)) problems.push(`KEV list last released ${days} days ago`);
   }
 
@@ -1014,35 +1014,38 @@ async function feedHealth(config: Config, deps: Deps, state: State): Promise<str
     const feeds = await get(`categories/${categoryId}/feeds`);
     if (!Array.isArray(feeds)) throw new Error("Miniflux: no feeds in the response");
     if (!feeds.length) problems.push("no feeds in the category");
-    for (const f of feeds) {
-      if (!Number.isSafeInteger(f?.id)) throw new Error("Miniflux: a feed without an id");
-      count++;
+    if (!feeds.every((f) => Number.isSafeInteger(f?.id))) throw new Error("Miniflux: a feed without an id");
+    count = feeds.length;
+    // All at once, so a hanging server costs one timeout; the results keep the feeds' order.
+    const found = feeds.map(async (f): Promise<string[]> => {
       const name = clean(stripHtml(f.title), 60) || `feed ${f.id}`;
-      if (f.disabled) {
-        problems.push(`${name}: disabled`);
-        continue;
-      }
+      if (f.disabled) return [`${name}: disabled`];
+      const own: string[] = [];
       if (f.parsing_error_count > 0) {
         const said = clean(stripHtml(f.parsing_error_message), 80) || "no message";
-        problems.push(`${name}: failing (${Number(f.parsing_error_count)} errors: ${said})`);
+        own.push(`${name}: failing (${Number(f.parsing_error_count)} errors: ${said})`);
       }
-      // A feed carries only the time of its last poll, so ask for its newest entry.
-      const r = await get(`feeds/${f.id}/entries?order=published_at&direction=desc&limit=1`);
-      if (!Array.isArray(r?.entries)) throw new Error("Miniflux: no entries in the response");
-      if (!r.entries.length) {
-        problems.push(`${name}: no entries`);
-        continue;
+      try {
+        // A feed carries only the time of its last poll, so ask for its newest entry.
+        const r = await get(`feeds/${f.id}/entries?order=published_at&direction=desc&limit=1`);
+        if (!Array.isArray(r?.entries)) throw new Error("Miniflux: no entries in the response");
+        if (!r.entries.length) return [...own, `${name}: no entries`];
+        const days = age(r.entries[0]?.published_at);
+        if (Number.isNaN(days)) own.push(`${name}: newest entry has no readable date`);
+        else if (days > quietDays) own.push(`${name}: quiet for ${days} days`);
+      } catch (err) {
+        deps.log(`feed health check of feed ${f.id} failed: ${(err as Error).message}`);
+        own.push(`${name}: check failed`);
       }
-      const days = age(r.entries[0]?.published_at);
-      if (Number.isNaN(days)) problems.push(`${name}: newest entry has no readable date`);
-      else if (days > quietDays) problems.push(`${name}: quiet for ${days} days`);
-    }
+      return own;
+    });
+    problems.push(...(await Promise.all(found)).flat());
   } catch (err) {
     deps.log(`feed health check failed: ${(err as Error).message}`);
     // The message stays in the journal: it isn't ours to put in the digest.
     problems.push("the feed check failed (see the journal)");
   }
-  return `${HEALTH} ${problems.length ? problems.join("; ") : `ok (${count} feeds)`}.`;
+  return `${HEALTH} ${problems.length ? problems.join("; ") : `ok (${count} feed${count === 1 ? "" : "s"})`}.`;
 }
 
 async function readNews(config: Config, deps: Deps, inventory: Inventory, store: Store) {
@@ -1157,10 +1160,21 @@ async function readNews(config: Config, deps: Deps, inventory: Inventory, store:
 }
 
 async function readKev(config: Config, deps: Deps, inventory: Inventory, store: Store) {
-  const r = await getJson(deps, config.kev!.url, {}, "KEV");
-  const all: any[] = Array.isArray(r?.vulnerabilities) ? r.vulnerabilities : [];
-  const listed = all.filter((v) => /^CVE-\d{4}-\d{4,7}$/.test(v?.cveID));
-  if (!listed.length) throw new Error("KEV: no vulnerabilities in the response");
+  let r: any;
+  let listed: any[];
+  try {
+    r = await getJson(deps, config.kev!.url, {}, "KEV");
+    const all: any[] = Array.isArray(r?.vulnerabilities) ? r.vulnerabilities : [];
+    listed = all.filter((v) => /^CVE-\d{4}-\d{4,7}$/.test(v?.cveID));
+    if (!listed.length) throw new Error("KEV: no vulnerabilities in the response");
+  } catch (err) {
+    // So the health line can't pass the list on an earlier read's date.
+    if (store.state.kev) {
+      delete store.state.kev.released;
+      store.save();
+    }
+    throw err;
+  }
   const released = String(r.dateReleased ?? "");
   if (!store.state.kev) {
     note(config.stateDir, deps.now(), `KEV baseline recorded: ${listed.length} entries, none reported.`);
