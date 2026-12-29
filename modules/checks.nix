@@ -6,7 +6,8 @@
 #
 # module-defaults renders the test home's relay.json and vault-search wrapper,
 # with and without watch.opencode and search.sandbox = false: unset, neither
-# option may leave a trace.
+# option may leave a trace. It also evaluates the assertions on a remote
+# search.ollamaUrl.
 { config, lib, ... }:
 let
   testHome = config.flake.homeConfigurations.test-home;
@@ -40,7 +41,27 @@ in
             };
             relay = home: toString home.config.systemd.user.services.opencode-relay.Service.ExecStart;
             search = home: home.config.programs.mcp.servers.vault.command;
+            withSearch =
+              settings: testHome.extendModules { modules = [ { crann.vault-sync.search = settings; } ]; };
+            accepted =
+              settings:
+              let
+                result = builtins.tryEval (lib.all (a: a.assertion) (withSearch settings).config.assertions);
+              in
+              result.success && result.value;
+            remote = {
+              ollamaUrl = "https://ollama.example.lan";
+              allowRemoteOllama = true;
+              sandbox = false;
+            };
           in
+          assert accepted { };
+          assert accepted remote;
+          assert !accepted (remote // { sandbox = true; });
+          assert !accepted (remote // { allowRemoteOllama = false; });
+          assert !accepted (remote // { ollamaUrl = "http://ollama.example.lan"; });
+          assert !accepted (remote // { ollamaUrl = "https://user@ollama.example.lan"; });
+          assert !accepted (remote // { ollamaUrl = "https://ollama.example.lan/path"; });
           pkgs.runCommand "crann-module-defaults" { nativeBuildInputs = [ pkgs.jq ]; } ''
             set -- ${relay testHome}
             jq -e '.watch | has("opencode") | not' "$2"
@@ -52,6 +73,8 @@ in
 
             grep -qF -- --bwrap ${search testHome}
             if grep -qF -- --bwrap ${search changed}; then exit 1; fi
+            if grep -qF -- --allow-remote-ollama ${search testHome}; then exit 1; fi
+            grep -qF -- --allow-remote-ollama ${search (withSearch remote)}
             touch $out
           '';
       };

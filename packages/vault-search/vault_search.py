@@ -12,8 +12,11 @@ the vault. Embeddings live in a SQLite file in the cache directory, which only
 `index` writes. With --bwrap the program re-runs itself in a sandbox that sees
 the Nix store, the vault's wiki/ and .vault-meta/ (read-only) and the cache.
 The sandbox shares the host's network to reach Ollama; that only loopback is
-used is enforced here (loopback_url), not by the sandbox. Without --bwrap
-there is no sandbox: whatever runs this program (e.g. a container) is then the
+used is enforced here (loopback_url), not by the sandbox.
+--allow-remote-ollama also accepts an https Ollama elsewhere (remote_url),
+which gets no text until it reports cloud disabled and the model local. The
+sandbox has none of the host's DNS or certificate files, so a remote Ollama
+needs no sandbox. Without --bwrap there is no sandbox: whatever runs this program (e.g. a container) is then the
 only limit on what it and retrieve.py can read and write.
 """
 
@@ -28,6 +31,7 @@ import operator
 import os
 import re
 import sqlite3
+import ssl
 import stat
 import subprocess
 import sys
@@ -260,6 +264,29 @@ def loopback_url(url):
     return f"http://{hosts[parts.hostname]}:{parts.port or 11434}"
 
 
+def remote_url(url):
+    """An https root URL with nothing else in it; its default port is 443."""
+    message = "a remote Ollama URL must be an https root: no credentials, path, query or fragment"
+    # urlsplit drops tabs and newlines, and reads an empty query or fragment
+    # as none, so look at the text itself.
+    if not all("!" <= char <= "~" for char in url) or any(c in url for c in "?#%\\"):
+        raise ValueError(message)
+    parts = urllib.parse.urlsplit(url)
+    if (
+        parts.scheme != "https"
+        or not parts.hostname
+        or "@" in parts.netloc
+        or parts.path not in ("", "/")
+    ):
+        raise ValueError(message)
+    parts.port  # raises ValueError on a bad one
+    return f"https://{parts.netloc}"
+
+
+def cloud_tag(model):
+    return ":" in model and "cloud" in model.rsplit(":", 1)[1].lower()
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
@@ -276,10 +303,15 @@ def normalise(values):
 
 
 class Ollama:
-    def __init__(self, url, model):
-        self.url = loopback_url(url)
+    def __init__(self, url, model, allow_remote=False):
+        self.remote = allow_remote and urllib.parse.urlsplit(url).scheme == "https"
+        self.url = remote_url(url) if self.remote else loopback_url(url)
         self.model = model
-        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+        handlers = [urllib.request.ProxyHandler({}), _NoRedirect]
+        if self.remote:
+            # Verifies the certificate and the host name.
+            handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+        self._opener = urllib.request.build_opener(*handlers)
 
     def _request(self, path, timeout, payload=None):
         request = urllib.request.Request(
@@ -299,17 +331,36 @@ class Ollama:
             raise SemanticUnavailable(f"Ollama unavailable ({type(exc).__name__})") from exc
         return data
 
+    def _refused(self, why):
+        return SemanticUnavailable(f"remote Ollama refused: {why}", reason="remote Ollama refused")
+
     def digest(self):
+        """The installed model's digest. For a remote Ollama this is also the
+        proof that the model runs there and nowhere further."""
+        if self.remote:
+            if cloud_tag(self.model):
+                raise self._refused(f"{self.model} is a cloud model")
+            cloud = self._request("/api/status", TAGS_TIMEOUT).get("cloud")
+            if not isinstance(cloud, dict) or cloud.get("disabled") is not True:
+                raise self._refused("it does not report cloud disabled")
         names = {self.model} if ":" in self.model else {self.model, self.model + ":latest"}
         models = self._request("/api/tags", TAGS_TIMEOUT).get("models")
-        for model in models if isinstance(models, list) else []:
-            if isinstance(model, dict) and model.get("name") in names:
-                digest = model.get("digest")
-                if isinstance(digest, str) and digest:
-                    return digest
+        entries = [
+            model
+            for model in (models if isinstance(models, list) else [])
+            if isinstance(model, dict) and model.get("name") in names
+        ]
+        if self.remote and any(e.get("remote_host") or e.get("remote_model") for e in entries):
+            raise self._refused(f"{self.model} runs on another server")
+        for model in entries:
+            digest = model.get("digest")
+            if isinstance(digest, str) and digest:
+                return digest
         raise SemanticUnavailable(f"model {self.model} is not installed in Ollama")
 
     def embed(self, texts, timeout):
+        if self.remote:
+            self.digest()  # prove it again before any text leaves
         payload = {"model": self.model, "input": texts, "truncate": True}
         vectors = self._request("/api/embed", timeout, payload).get("embeddings")
         try:
@@ -762,6 +813,11 @@ def main(argv=None):
     parser.add_argument("--plugin", required=True, help="claude-obsidian source tree")
     parser.add_argument("--cache", default=os.path.expanduser("~/.cache/vault-search"))
     parser.add_argument("--ollama-url", default="http://127.0.0.1:11434")
+    parser.add_argument(
+        "--allow-remote-ollama",
+        action="store_true",
+        help="also accept an https Ollama elsewhere, which queries and vault text are sent to",
+    )
     parser.add_argument("--model", default="nomic-embed-text-v2-moe")
     parser.add_argument("--mode", choices=MODES, default="hybrid")
     parser.add_argument("--k", type=positive, default=60)
@@ -773,7 +829,7 @@ def main(argv=None):
     vault = os.path.realpath(args.vault)
     cache = os.path.realpath(args.cache)
     try:
-        ollama = Ollama(args.ollama_url, args.model)
+        ollama = Ollama(args.ollama_url, args.model, args.allow_remote_ollama)
     except ValueError as exc:
         parser.error(str(exc))
 
@@ -784,6 +840,8 @@ def main(argv=None):
         command += ["--plugin", os.path.realpath(args.plugin)]
         command += ["--ollama-url", args.ollama_url, "--model", args.model]
         command += ["--mode", args.mode, "--k", str(args.k), "--depth", str(args.depth)]
+        if args.allow_remote_ollama:
+            command.append("--allow-remote-ollama")
         command.append(args.command)
         writable = args.command == "index"
         os.execv(args.bwrap, sandbox_argv(args.bwrap, vault, cache, writable, command))
