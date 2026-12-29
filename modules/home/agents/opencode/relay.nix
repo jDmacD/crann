@@ -692,6 +692,18 @@
           }
         ];
 
+        # An IP address of this host's own, not a name, wildcard or loopback.
+        crann.agents.opencode.server.waitForAddresses = lib.mkIf (
+          cfg.mcp.enable
+          && (builtins.match "[0-9]+([.][0-9]+){3}" cfg.host != null || lib.hasInfix ":" cfg.host)
+          && !(lib.hasPrefix "127." cfg.host)
+          && !(lib.elem cfg.host [
+            "0.0.0.0"
+            "::"
+            "::1"
+          ])
+        ) [ cfg.host ];
+
         crann.agents.opencode.extraMcpServers = lib.mkIf cfg.mcp.enable {
           bridge = {
             type = "remote";

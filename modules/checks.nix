@@ -41,6 +41,10 @@ in
             };
             relay = home: toString home.config.systemd.user.services.opencode-relay.Service.ExecStart;
             search = home: home.config.programs.mcp.servers.vault.command;
+            startPre = home: home.config.systemd.user.services.opencode.Service.ExecStartPre;
+            withRelayHost =
+              host: testHome.extendModules { modules = [ { crann.agents.opencode.relay.host = host; } ]; };
+            lan = startPre (withRelayHost "192.0.2.1");
             withSearch =
               settings: testHome.extendModules { modules = [ { crann.vault-sync.search = settings; } ]; };
             accepted =
@@ -62,6 +66,14 @@ in
           assert !accepted (remote // { ollamaUrl = "http://ollama.example.lan"; });
           assert !accepted (remote // { ollamaUrl = "https://user@ollama.example.lan"; });
           assert !accepted (remote // { ollamaUrl = "https://ollama.example.lan/path"; });
+          # OpenCode waits for the relay's address only when it is a specific
+          # one of the host's own.
+          assert lib.length lan == 2 && lib.hasSuffix " 192.0.2.1" (lib.last lan);
+          assert lib.all (host: lib.length (startPre (withRelayHost host)) == 1) [
+            "127.0.0.1"
+            "0.0.0.0"
+            "relay"
+          ];
           pkgs.runCommand "crann-module-defaults" { nativeBuildInputs = [ pkgs.jq ]; } ''
             set -- ${relay testHome}
             jq -e '.watch | has("opencode") | not' "$2"

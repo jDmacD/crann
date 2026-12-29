@@ -24,6 +24,24 @@
       opencode = lib.getExe' agents.opencode.finalPackage "opencode";
       configFile = "${config.xdg.configHome}/opencode/service.json";
 
+      # A user unit can't order itself after the system's network-online.target,
+      # so poll for the addresses. Gives up after a minute (under the 90 s start
+      # timeout) and always exits 0: OpenCode must start without a LAN too.
+      waitForAddresses = pkgs.writeShellScript "opencode-wait-for-addresses" ''
+        set -u
+        waited=0
+        for address in "$@"; do
+          until [ -n "$(${lib.getExe' pkgs.iproute2 "ip"} -o address show to "$address")" ]; do
+            if [ "$waited" -ge 60 ]; then
+              echo "no interface has $address after ''${waited}s, starting anyway" >&2
+              exit 0
+            fi
+            ${lib.getExe' pkgs.coreutils "sleep"} 1
+            waited=$((waited + 1))
+          done
+        done
+      '';
+
       writeConfig = pkgs.writeShellScript "opencode-service-config" ''
         set -eu
         umask 077
@@ -119,6 +137,19 @@
           example = [ "sops-nix.service" ];
           description = "User units to start after, e.g. the one that provides passwordFile and the MCP servers' secrets.";
         };
+
+        waitForAddresses = lib.mkOption {
+          type = lib.types.listOf lib.types.str;
+          default = [ ];
+          example = [ "192.168.1.10" ];
+          description = ''
+            IP addresses to wait for, for up to a minute in total, before the
+            service starts (Linux). It starts anyway after that.
+            `relay.host` is added when it is a specific non-loopback address,
+            so OpenCode doesn't connect to the relay's `bridge` MCP server
+            before the interface is up.
+          '';
+        };
       };
 
       config = lib.mkIf (agents.enable && agents.opencode.enable && cfg.enable) {
@@ -134,7 +165,12 @@
             X-SwitchMethod = "keep-old";
           };
           Service = {
-            ExecStartPre = "${writeConfig}";
+            ExecStartPre = [
+              "${writeConfig}"
+            ]
+            ++ lib.optional (cfg.waitForAddresses != [ ]) (
+              "${waitForAddresses} ${lib.escapeShellArgs cfg.waitForAddresses}"
+            );
             ExecStart = "${cfg.shell} -lc ${lib.escapeShellArg "exec ${opencode} serve --service"}";
             Restart = "on-failure";
             RestartSec = 10;
