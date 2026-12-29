@@ -211,7 +211,16 @@
               }
             else
               null;
-          watch = template cfg.watch watchPermissions;
+          # The key is left out, not null, when unset: the file is then the
+          # same as without the option.
+          watch =
+            template cfg.watch watchPermissions
+            // lib.optionalAttrs (cfg.watch.opencode != null) {
+              opencode = {
+                inherit (cfg.watch.opencode) url passwordFile;
+                username = "opencode";
+              };
+            };
           bridge = template cfg.bridge (
             if cfg.bridge.permissions == [ ] then null else cfg.bridge.permissions
           );
@@ -548,6 +557,32 @@
             '';
           }
           // {
+            opencode = lib.mkOption {
+              type = lib.types.nullOr (
+                lib.types.submodule {
+                  options = {
+                    url = lib.mkOption {
+                      type = lib.types.str;
+                      example = "http://decks:4096";
+                      description = "URL of the OpenCode server for watch and patrol sessions.";
+                    };
+                    passwordFile = lib.mkOption {
+                      type = lib.types.nullOr lib.types.str;
+                      default = null;
+                      description = "File holding that server's password (user `opencode`); not inherited from relay.passwordFile.";
+                    };
+                  };
+                }
+              );
+              default = null;
+              description = ''
+                A second OpenCode server for watch and patrol sessions. The
+                bridge session, escalations and the notification button stay
+                with relay.opencodeUrl. null: one server for everything. With
+                it set, /healthz answers 503 when either server doesn't.
+              '';
+            };
+
             codeMode = lib.mkOption {
               type = lib.types.bool;
               default = false;

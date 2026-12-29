@@ -1,8 +1,9 @@
 // Entry point: opencode-relay <config.json>
-// The config holds no secrets: tokenFile, opencode.passwordFile and
-// notify.tokenFile are read at startup.
+// The config holds no secrets: tokenFile, opencode.passwordFile,
+// watch.opencode.passwordFile and notify.tokenFile are read at startup.
 import {
   MAX_BODY,
+  type ServerConfig,
   StateStore,
   createRelay,
   haNotifier,
@@ -20,15 +21,19 @@ if (!path) {
 const config = loadConfig(path);
 const token = config.tokenFile ? Buffer.from(readSecret(config.tokenFile)) : null;
 const reportsToken = config.reports ? Buffer.from(readSecret(config.reports.tokenFile)) : null;
-const password = config.opencode.passwordFile ? readSecret(config.opencode.passwordFile) : null;
-const auth = password ? `${config.opencode.username ?? "opencode"}:${password}` : null;
+const client = (server: ServerConfig) => {
+  const password = server.passwordFile ? readSecret(server.passwordFile) : null;
+  return opencodeClient(server.url, password ? `${server.username ?? "opencode"}:${password}` : null);
+};
+const watch = config.watch.opencode;
 const notifier = config.notify
   ? haNotifier(config.notify, config.notify.tokenFile ? readSecret(config.notify.tokenFile) : null)
   : null;
 
 const relay = createRelay({
   config,
-  opencode: opencodeClient(config.opencode.url, auth),
+  opencode: client(config.opencode),
+  watchOpencode: watch ? client(watch) : null,
   state: new StateStore(config.stateFile),
   token,
   reportsToken,
@@ -65,5 +70,6 @@ if (config.reports && config.incidents) {
 console.error(
   `opencode-relay: listening on ${config.listen.host}:${config.listen.port}` +
     `${token ? " (bearer token required)" : ""}, forwarding to ${config.opencode.url}` +
+    `${watch ? ` (watch sessions to ${watch.url})` : ""}` +
     `${notifier ? `, notifying ${config.notify!.service}` : ""}`,
 );

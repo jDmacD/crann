@@ -583,6 +583,173 @@ describe("session paging", () => {
   });
 });
 
+describe("watch.opencode", () => {
+  // IDs differ per server, and either server can be down or hang.
+  class Server extends FakeOpencode {
+    down = false;
+    hang = false;
+    calls = 0;
+    constructor(private tag: string) {
+      super();
+    }
+    private async up() {
+      this.calls++;
+      if (this.down) throw new Error("connection refused");
+      if (this.hang) await new Promise<never>(() => {});
+    }
+    async ping() {
+      await this.up();
+    }
+    async sessionExists(id: string) {
+      await this.up();
+      return super.sessionExists(id);
+    }
+    async createSession(t: any, title: string) {
+      await this.up();
+      const id = `ses_${this.tag}${++this.n}`;
+      this.sessions.set(id, { title, template: t, messages: [] });
+      return id;
+    }
+    async synthetic(id: string, text: string) {
+      await this.up();
+      return super.synthetic(id, text);
+    }
+    async getSession(id: string) {
+      await this.up();
+      const s = this.sessions.get(id);
+      if (!s) throw new Error("no such session");
+      return s.title.startsWith("watch: ") ? { metadata: { starship: "watch", group: "grafana/g" } } : { agent: "captain" };
+    }
+  }
+
+  function setup() {
+    const dir = mkdtempSync(join(tmpdir(), "relay-split-"));
+    const main = new Server("main");
+    const watch = new Server("watch");
+    const st = new StateStore(join(dir, "state.json"));
+    const base = config(join(dir, "state.json"));
+    const r = createRelay({
+      config: {
+        ...base,
+        watch: { ...base.watch, opencode: { url: "http://decks" } },
+        reports: { tokenFile: "/unused" },
+        retention: { watchHours: 1, patrolHours: 1 },
+      },
+      opencode: main,
+      watchOpencode: watch,
+      state: st,
+      token: Buffer.from(TOKEN),
+      reportsToken: Buffer.from("feed"),
+      log: () => {},
+      lookupTimeoutMs: 20,
+    });
+    const send = async (path: string, body: unknown) => {
+      const res = await r(post(path, body));
+      return { status: res.status, session: res.ok ? ((await res.json()) as any).session : "" };
+    };
+    const health = () => r(new Request("http://relay/healthz"));
+    return { r, main, watch, st, send, health };
+  }
+
+  test("watch and patrol sessions go to the watch server, the bridge to the other", async () => {
+    const { main, watch, st, send } = setup();
+    const g = await send("/grafana", firing("g"));
+    const p = await send("/event/patrol", { key: "media-20261223T1000", text: "t" });
+    const b = await send("/escalate", { summary: "x" });
+    expect([...watch.sessions.keys()]).toEqual([g.session, p.session]);
+    expect([...main.sessions.keys()]).toEqual([b.session]);
+    expect(st.load().groups["grafana/g"].server).toBe("watch");
+  });
+
+  test("a session stored for the top-level server is replaced without asking for it", async () => {
+    const { watch, st, send } = setup();
+    st.save({ groups: { "grafana/g": { session: "ses_old", updated: "" } } });
+    watch.sessions.set("ses_old", { title: "", template: {}, messages: [] });
+    expect((await send("/grafana", firing("g"))).session).not.toBe("ses_old");
+  });
+
+  test("without watch.opencode, state is as before and a second client is ignored", async () => {
+    const other = new Server("watch");
+    const dir = mkdtempSync(join(tmpdir(), "relay-one-"));
+    const st = new StateStore(join(dir, "state.json"));
+    const main = new Server("main");
+    const r = createRelay({
+      config: config(join(dir, "state.json")),
+      opencode: main,
+      watchOpencode: other,
+      state: st,
+      token: Buffer.from(TOKEN),
+      log: () => {},
+    });
+    await r(post("/grafana", firing("g")));
+    expect(main.sessions.size).toBe(1);
+    expect(Object.keys(st.load().groups["grafana/g"])).toEqual(["session", "updated"]);
+    main.down = true;
+    const res = await r(new Request("http://relay/healthz"));
+    expect([res.status, await res.text()]).toEqual([200, "ok"]);
+    expect(other.calls).toBe(0);
+  });
+
+  test("one server down leaves the other working, and healthz names it", async () => {
+    for (const which of ["main", "watch"] as const) {
+      const s = setup();
+      s[which].down = true;
+      expect((await s.send("/grafana", firing("g"))).status).toBe(which === "watch" ? 502 : 200);
+      expect((await s.send("/escalate", { summary: "x" })).status).toBe(which === "main" ? 502 : 200);
+      const res = await s.health();
+      expect(res.status).toBe(503);
+      expect(await res.text()).toEndWith(which === "main" ? ": bridge" : ": watch");
+      s[which].down = false;
+      expect((await s.health()).status).toBe(200);
+    }
+  });
+
+  test("a hung server doesn't block the other", async () => {
+    for (const which of ["main", "watch"] as const) {
+      const s = setup();
+      s[which].hang = true;
+      void s.send(which === "main" ? "/escalate" : "/grafana", which === "main" ? { summary: "x" } : firing("g"));
+      const other = which === "main" ? await s.send("/grafana", firing("g")) : await s.send("/escalate", { summary: "x" });
+      expect(other.status).toBe(200);
+      expect((await s.health()).status).toBe(503);
+    }
+  });
+
+  test("deliveries to both at once keep both in the state file", async () => {
+    const { st, send } = setup();
+    await Promise.all([send("/grafana", firing("g")), send("/escalate", { summary: "x" })]);
+    expect(st.load().bridge).toBeDefined();
+    expect(st.load().groups["grafana/g"]).toBeDefined();
+  });
+
+  test("a sender is found on whichever server has the session", async () => {
+    const { r, watch, send } = setup();
+    const w = await send("/grafana", firing("g"));
+    const report = async (sessionID: string) => {
+      const params = { name: "post_report", arguments: { title: "t" }, _meta: { "ai.opencode/sessionID": sessionID } };
+      await r(post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/call", params }));
+      await r.reportsSettled();
+      const res = await r(new Request("http://relay/reports", { headers: { authorization: "Bearer feed" } }));
+      return ((await res.json()) as any).reports.at(-1).from;
+    };
+    expect(await report(w.session)).toBe("watch");
+    expect(watch.sessions.has(w.session)).toBe(true);
+  });
+
+  test("cull lists and archives on the watch server only", async () => {
+    const { r, main, watch } = setup();
+    const archived: string[] = [];
+    const old = [{ id: "ses_w", metadata: { starship: "watch" }, updated: 0 }];
+    (watch as any).listSessions = async () => old.filter((x) => !archived.includes(x.id));
+    (watch as any).archiveSession = async (id: string) => void archived.push(id);
+    (main as any).listSessions = async () => {
+      throw new Error("not this one");
+    };
+    expect(await r.cull()).toBe(1);
+    expect(archived).toEqual(["ses_w"]);
+  });
+});
+
 describe("feed", () => {
   const FEED = "feed-only-token";
 

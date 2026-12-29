@@ -17,7 +17,8 @@
 //                       `log_incident` (an external command, e.g. a vault
 //                       incident script). With `usage` configured, the
 //                       read-only `crew_usage` (token usage report).
-// - GET  /healthz       Liveness, no auth.
+// - GET  /healthz       Liveness, no auth. With watch.opencode set, 503 naming
+//                       the OpenCode server that doesn't answer.
 // - GET  /reports       With `reports` configured: a read-only feed of short
 //                       entries and open incidents for a TV screen.
 //                       Has its own bearer token, good for nothing else. Adds
@@ -60,12 +61,20 @@ export interface SessionTemplate {
   titlePrefix: string;
 }
 
+export interface ServerConfig {
+  url: string;
+  username?: string;
+  passwordFile?: string | null;
+}
+
 export interface Config {
   listen: { host: string; port: number };
   tokenFile?: string | null;
-  opencode: { url: string; username?: string; passwordFile?: string | null };
+  opencode: ServerConfig;
   stateFile: string;
-  watch: SessionTemplate;
+  // watch.opencode: a server of its own for watch and patrol sessions; the
+  // bridge stays on the top-level one. Absent, both use the top-level one.
+  watch: SessionTemplate & { opencode?: ServerConfig | null };
   bridge: SessionTemplate;
   notify?: NotifyConfig | null;
   incidents?: IncidentsConfig | null;
@@ -116,6 +125,7 @@ export function loadConfig(path: string): Config {
   const c = JSON.parse(readFileSync(path, "utf8")) as Config;
   if (!c.listen?.port) throw new Error("config: listen.port is required");
   if (!c.opencode?.url) throw new Error("config: opencode.url is required");
+  if (c.watch?.opencode && !c.watch.opencode.url) throw new Error("config: watch.opencode.url is required");
   if (!c.stateFile) throw new Error("config: stateFile is required");
   if (!c.tokenFile && !isLoopback(c.listen.host)) {
     throw new Error(`config: tokenFile is required when listening on ${c.listen.host}`);
@@ -305,7 +315,9 @@ export interface HeldNotification {
 
 export interface State {
   bridge?: string;
-  groups: Record<string, { session: string; updated: string }>;
+  // server: "watch" when the session lives on watch.opencode; absent means the
+  // top-level server, which is also where `bridge` always is.
+  groups: Record<string, { session: string; updated: string; server?: "watch" }>;
   held?: HeldNotification[];
   reports?: Report[];
 }
@@ -360,6 +372,8 @@ export interface SessionDetail {
 }
 
 export interface Opencode {
+  // Rejects unless the server answers an authenticated request.
+  ping?(signal?: AbortSignal): Promise<void>;
   getSession?(id: string, signal?: AbortSignal): Promise<SessionDetail>;
   listSessions?(): Promise<SessionInfo[]>;
   archiveSession?(id: string): Promise<void>;
@@ -386,6 +400,9 @@ export function opencodeClient(url: string, auth: string | null, fetchImpl: type
   }
 
   return {
+    async ping(signal) {
+      await call("GET", "/api/session?archived=false&limit=1", undefined, signal);
+    },
     async getSession(id, signal) {
       const r = await call("GET", `/api/session/${encodeURIComponent(id)}`, undefined, signal);
       const s = r?.data ?? {};
@@ -526,6 +543,8 @@ export const runCommand: Runner = async (argv, timeoutMs) => {
 export interface RelayDeps {
   config: Config;
   opencode: Opencode;
+  // Required with config.watch.opencode, ignored without it.
+  watchOpencode?: Opencode | null;
   state: StateStore;
   token: Buffer | null;
   reportsToken?: Buffer | null;
@@ -560,20 +579,40 @@ export function createRelay(deps: RelayDeps) {
   }
   const log = deps.log ?? ((m: string) => console.error(`opencode-relay: ${m}`));
   const now = deps.now ?? (() => new Date());
+  // `split`: watch and patrol sessions live on a second server.
+  const split = !!config.watch.opencode;
+  if (split && !deps.watchOpencode) throw new Error("watch.opencode needs a client of its own");
+  const watchServer = split ? deps.watchOpencode! : opencode;
+
   // Serialise session lookups so two webhooks for one group can't both
   // create a session.
-  let chain: Promise<unknown> = Promise.resolve();
-  const serial = <T>(fn: () => Promise<T>): Promise<T> => {
-    const p = chain.then(fn, fn);
-    chain = p.catch(() => undefined);
-    return p;
+  const lock = () => {
+    let chain: Promise<unknown> = Promise.resolve();
+    return <T>(fn: () => Promise<T>): Promise<T> => {
+      const p = chain.then(fn, fn);
+      chain = p.catch(() => undefined);
+      return p;
+    };
+  };
+  // One lock for everything, unless split: then a server that hangs must not
+  // hold up the other's deliveries or the state-only writes. State is
+  // therefore re-read after every await, right before it is written.
+  const serial = lock();
+  const watchSerial = split ? lock() : serial;
+  const bridgeSerial = split ? lock() : serial;
+
+  // Synchronous, so no other write can fall between the read and the write.
+  const update = (change: (s: State) => void) => {
+    const s = state.load();
+    change(s);
+    state.save(s);
   };
 
   // Create a session; returns its ID and the text to send first. The
   // instructions travel in the same message as the first event: the server
   // gives each queued input its own model turn.
-  async function open(template: SessionTemplate, title: string, metadata: Record<string, string>) {
-    const id = await opencode.createSession(template, `${template.titlePrefix}${title}`, metadata);
+  async function open(server: Opencode, template: SessionTemplate, title: string, metadata: Record<string, string>) {
+    const id = await server.createSession(template, `${template.titlePrefix}${title}`, metadata);
     log(`created session ${id} (${template.titlePrefix}${title})`);
     return id;
   }
@@ -593,10 +632,12 @@ export function createRelay(deps: RelayDeps) {
     metadata: Record<string, string>,
     forget: boolean,
   ): Promise<string> {
-    return serial(async () => {
-      const s = state.load();
-      let id = s.groups[groupKey]?.session;
-      if (id && !(await opencode.sessionExists(id))) {
+    return watchSerial(async () => {
+      const entry = state.load().groups[groupKey];
+      // A session stored for the other server isn't asked for on this one.
+      const elsewhere = !!entry && (entry.server === "watch") !== split;
+      let id = elsewhere ? undefined : entry?.session;
+      if (id && !(await watchServer.sessionExists(id))) {
         log(`session ${id} for ${groupKey} is gone; creating a new one`);
         id = undefined;
       }
@@ -607,27 +648,28 @@ export function createRelay(deps: RelayDeps) {
       }
       let first = text;
       if (!id) {
-        id = await open(config.watch, title, { starship: "watch", group: clean(groupKey, 100) });
+        id = await open(watchServer, config.watch, title, { starship: "watch", group: clean(groupKey, 100) });
         first = withInstructions(config.watch, id, text);
       }
-      await opencode.synthetic(id, first, description, metadata);
-      if (forget) delete s.groups[groupKey];
-      else s.groups[groupKey] = { session: id, updated: now().toISOString() };
-      state.save(s);
+      await watchServer.synthetic(id, first, description, metadata);
+      const session = id;
+      update((s) => {
+        if (forget) delete s.groups[groupKey];
+        else s.groups[groupKey] = { session, updated: now().toISOString(), ...(split ? { server: "watch" as const } : {}) };
+      });
       return id;
     });
   }
 
   async function deliverToBridge(text: string, description: string, metadata: Record<string, string>) {
-    return serial(async () => {
-      const s = state.load();
-      let id = s.bridge;
+    return bridgeSerial(async () => {
+      let id = state.load().bridge;
       if (id && !(await opencode.sessionExists(id))) id = undefined;
       let first = text;
       if (!id) {
-        id = await open(config.bridge, "bridge", { starship: "bridge" });
-        s.bridge = id;
-        state.save(s);
+        const created = await open(opencode, config.bridge, "bridge", { starship: "bridge" });
+        id = created;
+        update((s) => (s.bridge = created));
         first = withInstructions(config.bridge, id, text);
       }
       await opencode.synthetic(id, first, description, metadata);
@@ -647,7 +689,10 @@ export function createRelay(deps: RelayDeps) {
     if (state.load().bridge === sessionID) return "captain";
     const cached = senders.get(sessionID);
     if (cached) return cached;
-    if (!opencode.getSession) return "unknown";
+    // The session may be on either server: ask both at once, so one being
+    // down doesn't delay the answer from the other.
+    const servers = (split ? [opencode, watchServer] : [opencode]).filter((o) => o.getSession);
+    if (!servers.length) return "unknown";
     const abort = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -657,13 +702,15 @@ export function createRelay(deps: RelayDeps) {
           reject(new Error("timed out"));
         }, deps.lookupTimeoutMs ?? 2000);
       });
-      const s = await Promise.race([opencode.getSession(sessionID, abort.signal), timeout]);
+      const lookup = async (o: Opencode) => ({ s: await o.getSession!(sessionID, abort.signal), main: o === opencode });
+      const found = servers.length > 1 ? Promise.any(servers.map(lookup)) : lookup(servers[0]);
+      const { s, main } = await Promise.race([found, timeout]);
       const group = s.metadata?.group ?? "";
       let from = "unknown";
       if (s.parentID) from = feedLine(s.agent, 40) || "unknown";
       else if (s.metadata?.starship === "watch") from = group.startsWith("patrol/") ? patrolName(group) : "watch";
       // A session on the bridge's agent that the Admiral prompts directly.
-      else if (config.bridge.agent && s.agent === config.bridge.agent) from = "captain";
+      else if (main && config.bridge.agent && s.agent === config.bridge.agent) from = "captain";
       // "unknown" is looked up again next time: the session's agent can change.
       if (from !== "unknown") {
         if (senders.size >= 500) senders.clear();
@@ -809,8 +856,8 @@ export function createRelay(deps: RelayDeps) {
         severity: held.some((h) => h.severity === "warning") ? "warning" : "info",
       });
       sent.push(now().getTime());
-      s.held = [];
-      state.save(s);
+      // `held` only grows under `serial`, which is ours until we return.
+      update((s) => (s.held = []));
       log(`sent digest of ${held.length} held notifications`);
       return true;
     });
@@ -1105,21 +1152,21 @@ export function createRelay(deps: RelayDeps) {
   // for debugging.
   async function cull(): Promise<number> {
     const r = config.retention;
-    if (!r || !opencode.listSessions || !opencode.archiveSession) return 0;
-    return serial(async () => {
+    if (!r || !watchServer.listSessions || !watchServer.archiveSession) return 0;
+    return watchSerial(async () => {
       const t = now().getTime();
       let n = 0;
-      for (const x of await opencode.listSessions!()) {
+      for (const x of await watchServer.listSessions!()) {
         if (x.metadata?.starship !== "watch") continue;
         const patrol = (x.metadata.group ?? "").startsWith("patrol/");
         const hours = patrol ? r.patrolHours : r.watchHours;
         if (t - x.updated < hours * 3600_000) continue;
-        await opencode.archiveSession!(x.id);
+        await watchServer.archiveSession!(x.id);
         n++;
       }
       if (n) {
+        const live = new Set((await watchServer.listSessions!()).map((x) => x.id));
         const s = state.load();
-        const live = new Set((await opencode.listSessions!()).map((x) => x.id));
         for (const [k, v] of Object.entries(s.groups)) if (!live.has(v.session)) delete s.groups[k];
         state.save(s);
         log(`archived ${n} idle session(s)`);
@@ -1128,9 +1175,38 @@ export function createRelay(deps: RelayDeps) {
     });
   }
 
+  // With one server /healthz is liveness only. With two it also says which
+  // server doesn't answer (503); the relay goes on serving the other.
+  let down = "";
+  async function health(): Promise<Response> {
+    if (!split) return new Response("ok");
+    const answers = async (name: string, o: Opencode) => {
+      const abort = new AbortController();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const timeout = new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            abort.abort();
+            reject(new Error("timed out"));
+          }, deps.lookupTimeoutMs ?? 2000);
+        });
+        await Promise.race([o.ping?.(abort.signal), timeout]);
+        return "";
+      } catch {
+        return name;
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    const failed = (await Promise.all([answers("bridge", opencode), answers("watch", watchServer)])).filter(Boolean).join(", ");
+    if (failed !== down) log(failed ? `OpenCode server not answering: ${failed}` : "both OpenCode servers answer again");
+    down = failed;
+    return failed ? new Response(`OpenCode server not answering: ${failed}`, { status: 503 }) : new Response("ok");
+  }
+
   async function handle(req: Request): Promise<Response> {
     const url = new URL(req.url);
-    if (req.method === "GET" && url.pathname === "/healthz") return new Response("ok");
+    if (req.method === "GET" && url.pathname === "/healthz") return health();
     // Its own token, and only here; the main token is refused.
     if (reportsToken && req.method === "GET" && url.pathname === "/reports") {
       if (!authorised(req, reportsToken)) return new Response("forbidden", { status: 403 });
