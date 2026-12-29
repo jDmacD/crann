@@ -4,6 +4,8 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -791,6 +793,95 @@ class TwoDatabases(Case):
         ok, out = run()
         self.assertFalse(ok)
         self.assertIn("opencode.db: 3 match, 0 new, 1 mismatch", out)
+
+
+class Runs(Case):
+    """`--to postgres` as a whole run: the lock, the cap and the dry run."""
+
+    FLAGS = ["export", "--to", "postgres", "--series-host", "troi"]
+    # The second database's connection never comes; the cap is shortened.
+    HANGS = """
+import sys, time
+import test_opencode_usage as t
+
+database, calls = t.FakeDatabase(), []
+
+def connect(password_file):
+    calls.append(1)
+    if len(calls) == 2:
+        time.sleep(60)
+    return database.connect()
+
+t.ou.pg_connect = connect
+t.ou.RUN_CAP_S = 3
+time.time = lambda: t.NOW
+sys.exit(t.ou.main(sys.argv[1:]))
+"""
+
+    def setUp(self):
+        super().setUp()
+        # No exchange rate is fetched from a test.
+        ou.save_json(os.path.join(self.state, "rate.json"), {"attempted": 10**11})
+
+    def main(self, *flags):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(ou.time, "time", return_value=NOW):
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = ou.main([*self.FLAGS, *flags, "--db", self.db, "--state-dir", self.state])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_an_overlapping_run_does_nothing(self):
+        self.add("msg_1", data())
+        database = FakeDatabase()
+        with mock.patch.object(ou, "pg_connect", return_value=database.connect()) as connect:
+            with ou.run_lock(self.state) as locked:
+                self.assertTrue(locked)
+                code, _, err = self.main()
+            self.assertEqual(code, 0)
+            self.assertIn("another run is still going", err)
+            connect.assert_not_called()
+            self.assertFalse(os.path.exists(os.path.join(self.state, "state.json")))
+            # The lock is free again.
+            self.assertEqual(self.main()[0], 0)
+            connect.assert_called_once()
+
+    def test_a_hanging_run_is_stopped_and_keeps_what_it_committed(self):
+        self.add("msg_1", data())
+        other = os.path.join(self.tmp.name, "other.db")
+        with contextlib.closing(sqlite3.connect(self.db)) as source, contextlib.closing(sqlite3.connect(other)) as copy:
+            source.backup(copy)
+        flags = [*self.FLAGS, "--db", self.db, "--db", other, "--state-dir", self.state]
+        run = subprocess.run(
+            [sys.executable, "-B", "-c", self.HANGS, *flags], cwd=HERE, capture_output=True, text=True, timeout=30
+        )
+        self.assertEqual(run.returncode, 1, run.stderr)
+        self.assertIn("stopped after 3 s", run.stderr)
+        self.assertEqual(list(ou.load_json(os.path.join(self.state, "state.json"))), [os.path.abspath(self.db)])
+        with ou.run_lock(self.state) as locked:
+            self.assertTrue(locked)
+
+    def test_the_dry_run_covers_the_backfill_window(self):
+        self.add("msg_26d", data(model="old-model"), age_s=26 * 86400)
+        self.add("msg_28d", data(model="gone-model"), age_s=28 * 86400)
+        # State from earlier runs must not narrow it.
+        ou.save_json(os.path.join(self.state, "state.json"), {os.path.abspath(self.db): {"watermark": NOW_MS}})
+        with mock.patch.object(ou, "pg_connect", return_value=FakeDatabase().connect()):
+            code, out, err = self.main("--dry-run")
+        self.assertEqual(code, 0, err)
+        self.assertIn("old-model", out)
+        self.assertNotIn("gone-model", out)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "postgres.lock")))
+
+    def test_only_a_name_before_the_equals_sign_is_a_name(self):
+        for spec, expected in (
+            ("decks.db=/data/opencode.db", ("decks.db", "/data/opencode.db")),
+            ("decks.db=/data/a=b.db", ("decks.db", "/data/a=b.db")),
+            ("/data/a=b/opencode.db", ("opencode.db", "/data/a=b/opencode.db")),
+            ("./a=b.db", ("a=b.db", "./a=b.db")),
+            ("my data=1.db", ("my data=1.db", "my data=1.db")),
+            ("=x.db", ("=x.db", "=x.db")),
+        ):
+            self.assertEqual(ou.parse_db(spec), expected)
 
 
 class Columns(Case):

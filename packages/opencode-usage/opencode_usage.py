@@ -21,17 +21,21 @@ re-sends everything from the last 27 days.
 `export --to postgres` writes the same rows straight into the tables that
 Telegraf created, for a host whose Telegraf can't read the database. The
 connection comes from libpq's PG* variables. A database's state is saved only
-after its transaction commits. `--series-host` fills the `host` tag: it names
+after its transaction commits. A run is stopped after 50 s, and one that finds
+another still writing exits 0 at once. `--series-host` fills the `host` tag: it names
 the series, not the machine. A row is one message per set of tags, so changing
 it (or a `--db` name) counts the last 27 days twice.
 """
 
 import argparse
+import contextlib
+import fcntl
 import json
 import math
 import os
 import pwd
 import re
+import signal
 import sqlite3
 import sys
 import time
@@ -54,8 +58,19 @@ FETCH_TIMEOUT_S = 5
 FETCH_RETRY_S = 900
 BUSY_TIMEOUT_S = 10
 CONNECT_TIMEOUT_S = 10
-STATEMENT_TIMEOUT_MS = 60_000
+STATEMENT_TIMEOUT_MS = 40_000
+# A `--to postgres` run ends within this, before the next one is due.
+RUN_CAP_S = 50
+# A peer that has gone silent is given up on in about half a minute or less.
+TCP_OPTIONS = {
+    "keepalives": 1,
+    "keepalives_idle": 10,
+    "keepalives_interval": 5,
+    "keepalives_count": 3,
+    "tcp_user_timeout": 20_000,  # ms
+}
 SERIES_HOST = re.compile(r"[A-Za-z0-9._-]{1,64}")
+DB_NAME = re.compile(r"[A-Za-z0-9._-]{1,64}")
 
 # `export` labels messages created from this time on by their relay session;
 # older ones keep the message's own agent. agent is a tag, so re-sending an
@@ -454,9 +469,13 @@ def usage_records(db, m, prices, rate):
 
 
 def parse_db(spec):
-    """(name, path) of "NAME=PATH", or of a path, named after its file."""
+    """(name, path) of "NAME=PATH", or of a path, named after its file.
+
+    A path may hold "=" too: only what looks like a name before the first one
+    is taken as one (write "./a=b.db" for a relative path that does).
+    """
     name, separator, path = spec.partition("=")
-    if separator and name and "/" not in name:
+    if separator and DB_NAME.fullmatch(name):
         return name, path
     return os.path.basename(spec), spec
 
@@ -622,6 +641,7 @@ def pg_connect(password_file):
         "connect_timeout": CONNECT_TIMEOUT_S,
         "options": f"-c statement_timeout={STATEMENT_TIMEOUT_MS}",
         "application_name": "opencode-usage",
+        **TCP_OPTIONS,
     }
     if password_file:
         with open(password_file, encoding="utf-8") as f:
@@ -664,7 +684,8 @@ def dry_run(databases, prices, series_host, now_s, connect):
     ok = True
     for db, path in map(parse_db, databases):
         try:
-            # No state and no exchange rate: tags depend on neither.
+            # With no state, export_database emits the whole backfill window.
+            # No exchange rate either: tags depend on neither.
             records, _ = export_database(db, path, {}, prices, None, now_s)
             combinations = {}
             for record in records:
@@ -690,6 +711,42 @@ def dry_run(databases, prices, series_host, now_s, connect):
                 print(f"  {status} {table} tag_id={ident} tags={json.dumps(tags, sort_keys=True)} stored={stored}")
         ok = ok and not count["mismatch"]
     return ok
+
+
+@contextlib.contextmanager
+def run_cap():
+    """Ends the process if the block takes more than RUN_CAP_S.
+
+    It exits on the spot rather than raising: unwinding could wait on the very
+    connection that hangs. A database's state is saved only after its commit,
+    and the server rolls back what wasn't committed.
+    """
+
+    def expired(signum, frame):
+        os.write(2, f"opencode-usage: stopped after {RUN_CAP_S} s; uncommitted rows are sent next time\n".encode())
+        os._exit(1)
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.alarm(RUN_CAP_S)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+@contextlib.contextmanager
+def run_lock(state_dir):
+    """True if this run holds the state folder's lock, False if another does."""
+    os.makedirs(state_dir, mode=0o700, exist_ok=True)
+    # The kernel drops the lock with the process, however it ends.
+    with open(os.path.join(state_dir, "postgres.lock"), "a", encoding="utf-8") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
 
 
 # ---------- report ----------
@@ -840,10 +897,19 @@ def main(argv=None, prices_path=None):
             def connect():
                 return pg_connect(args.password_file)
 
-            if args.dry_run:
-                ok = dry_run(databases, prices, args.series_host, time.time(), connect)
-            else:
-                ok = export_postgres(databases, prices, args.state_dir, args.series_host, time.time(), connect)
+            with run_cap():
+                if args.dry_run:
+                    # Writes nothing, not even a lock file.
+                    ok = dry_run(databases, prices, args.series_host, time.time(), connect)
+                else:
+                    with run_lock(args.state_dir) as locked:
+                        if not locked:
+                            # Not a failure: the run that holds the lock delivers.
+                            print("opencode-usage: another run is still going; nothing done", file=sys.stderr)
+                            return 0
+                        ok = export_postgres(
+                            databases, prices, args.state_dir, args.series_host, time.time(), connect
+                        )
             return 0 if ok else 1
         else:
             lines, state = export(databases, prices, args.state_dir, time.time())
