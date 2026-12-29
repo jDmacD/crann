@@ -1,6 +1,7 @@
 """Build-time tests. CLAUDE_OBSIDIAN_SRC is the plugin source tree: keyword
 search and index building run its real scripts. Ollama is faked (in process,
-or by a small HTTP server on loopback). bwrap isn't run: see sandbox_argv."""
+or by a small HTTP or HTTPS server on loopback; `openssl` makes the latter's
+certificate). bwrap isn't run: see sandbox_argv."""
 
 import hashlib
 import http.server
@@ -9,6 +10,7 @@ import json
 import os
 import socket
 import sqlite3
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -386,6 +388,222 @@ class OllamaTest(unittest.TestCase):
                 vs.loopback_url(url)
 
 
+class RemoteOllamaServer(http.server.BaseHTTPRequestHandler):
+    """An Ollama whose answers the test sets. Records what it was asked."""
+
+    def reply(self, data):
+        if self.server.redirect:
+            self.send_response(302)
+            self.send_header("Location", self.server.redirect + self.path)
+            self.end_headers()
+            return
+        body = json.dumps(data).encode()
+        self.send_response(200 if data is not None else 404)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self.server.requests.append(self.path)
+        if self.path == "/api/status":
+            self.reply(self.server.status)
+        else:
+            self.reply({"models": [self.server.model]})
+
+    def do_POST(self):
+        self.server.requests.append(self.path)
+        length = int(self.headers["Content-Length"])
+        texts = json.loads(self.rfile.read(length))["input"]
+        self.reply({"embeddings": [[3.0, 4.0] for _ in texts]})
+
+    def log_message(self, *args):
+        pass
+
+
+class QuietServer(http.server.HTTPServer):
+    def handle_error(self, request, client_address):
+        pass  # a client that refuses the certificate
+
+
+class RemoteOllamaTest(VaultCase):
+    """A real TLS server on loopback stands for the remote one."""
+
+    @classmethod
+    def setUpClass(cls):
+        temporary = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(temporary.cleanup)
+        cls.certificate = os.path.join(temporary.name, "certificate.pem")
+        cls.key = os.path.join(temporary.name, "key.pem")
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2"]
+            + ["-subj", "/CN=ollama", "-addext", "subjectAltName=IP:127.0.0.1"]
+            + ["-keyout", cls.key, "-out", cls.certificate],
+            check=True,
+            capture_output=True,
+        )
+
+    def setUp(self):
+        super().setUp()
+        self.build_keyword_index()
+        server = QuietServer(("127.0.0.1", 0), RemoteOllamaServer)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(self.certificate, self.key)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        server.requests = []
+        server.redirect = None
+        server.status = {"cloud": {"disabled": True}}
+        server.model = {"name": "m:latest", "digest": "abc"}
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.server = server
+        self.url = f"https://127.0.0.1:{server.server_port}"
+        self.trust(self.certificate)
+
+    def trust(self, certificate):
+        # nixpkgs' OpenSSL reads NIX_SSL_CERT_FILE first, and a Nix build sets
+        # it to a file that doesn't exist.
+        names = ("NIX_SSL_CERT_FILE", "SSL_CERT_FILE")
+        patcher = mock.patch.dict(os.environ, dict.fromkeys(names, certificate))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def remote(self, model="m"):
+        return vs.Ollama(self.url, model, allow_remote=True)
+
+    def assert_nothing_sent(self, ollama, reason="remote Ollama refused"):
+        self.server.requests.clear()
+        with self.assertRaises(vs.SemanticUnavailable):
+            ollama.embed(["solar"], 5)
+        response = vs.search(self.config(ollama=ollama), "solar", 5)
+        self.assertEqual(response["mode"], f"keywords only: {reason}")
+        self.assertEqual(self.paths(response), ["wiki/concepts/Solar-Panels.md"])
+        with self.assertRaises(vs.SemanticUnavailable):
+            vs.build_index(self.vault, self.cache, ollama)
+        self.assertNotIn("/api/embed", self.server.requests)
+
+    def assert_certificate_refused(self):
+        """Refused for the certificate, not for some other failure to connect."""
+        self.assert_nothing_sent(self.remote(), "Ollama unavailable")
+        with self.assertRaises(vs.SemanticUnavailable) as caught:
+            self.remote().digest()
+        self.assertIsInstance(caught.exception.__cause__.reason, ssl.SSLCertVerificationError)
+        self.assertEqual(self.server.requests, [])
+
+    def test_index_and_search(self):
+        vs.build_index(self.vault, self.cache, self.remote())
+        response = vs.search(self.config(ollama=self.remote()), "solar", 5)
+        self.assertEqual(response["mode"], "hybrid")
+        self.assertEqual(self.server.requests[:2], ["/api/status", "/api/tags"])
+
+    def test_status_is_required(self):
+        for status in (
+            None,  # 404: an Ollama without the endpoint
+            {},
+            {"cloud": None},
+            {"cloud": {}},
+            {"cloud": {"disabled": False}},
+            {"cloud": {"disabled": "true"}},
+        ):
+            with self.subTest(status=status):
+                self.server.status = status
+                reason = "Ollama unavailable" if status is None else "remote Ollama refused"
+                self.assert_nothing_sent(self.remote(), reason)
+                self.assertNotIn("/api/tags", self.server.requests)
+
+    def test_cloud_model(self):
+        for model in ("m:cloud", "m:120b-Cloud"):
+            with self.subTest(model=model):
+                self.server.model = {"name": model, "digest": "abc"}
+                self.assert_nothing_sent(self.remote(model))
+                self.assertEqual(self.server.requests, [])
+
+    def test_model_served_from_elsewhere(self):
+        for field in ("remote_host", "remote_model"):
+            with self.subTest(field=field):
+                self.server.model = {"name": "m:latest", "digest": "abc", field: "x"}
+                self.assert_nothing_sent(self.remote())
+
+    def test_status_is_checked_again_before_text_leaves(self):
+        ollama = self.remote()
+        ollama.digest()
+        self.server.status = {"cloud": {"disabled": False}}
+        self.assert_nothing_sent(ollama)
+
+    def test_untrusted_certificate(self):
+        self.trust(os.devnull)
+        self.assert_certificate_refused()
+
+    def test_wrong_host_name(self):
+        self.url = f"https://localhost:{self.server.server_port}"
+        self.assert_certificate_refused()
+
+    def test_redirect_is_not_followed(self):
+        self.server.redirect = self.url + "/elsewhere"
+        self.assert_nothing_sent(self.remote(), "Ollama unavailable")
+        self.assertFalse([p for p in self.server.requests if p.startswith("/elsewhere")])
+
+    def test_proxy_is_ignored(self):
+        proxy = f"http://127.0.0.1:{closed_port()}"
+        environment = {"https_proxy": proxy, "HTTPS_PROXY": proxy, "no_proxy": ""}
+        with mock.patch.dict(os.environ, environment):
+            self.assertEqual(self.remote().digest(), "abc")
+
+    def test_unreachable(self):
+        self.url = f"https://127.0.0.1:{closed_port()}"
+        self.assert_nothing_sent(self.remote(), "Ollama unavailable")
+
+    def test_index_error_from_the_command_line(self):
+        self.server.status = {"cloud": {"disabled": False}}
+        arguments = ["--vault", self.vault, "--plugin", PLUGIN, "--cache", self.cache]
+        arguments += ["--ollama-url", self.url, "--model", "m", "--allow-remote-ollama"]
+        with mock.patch.object(sys, "stderr", io.StringIO()) as stderr:
+            self.assertEqual(vs.main([*arguments, "index"]), 1)
+        self.assertIn("remote Ollama refused: it does not report cloud disabled", stderr.getvalue())
+
+
+class RemoteUrlTest(unittest.TestCase):
+    def test_accepted(self):
+        for url, expected in (
+            ("https://ollama.example.lan", "https://ollama.example.lan"),
+            ("https://ollama.example.lan/", "https://ollama.example.lan"),
+            ("https://ollama.example.lan:8443", "https://ollama.example.lan:8443"),
+        ):
+            ollama = vs.Ollama(url, "m", allow_remote=True)
+            self.assertEqual((ollama.url, ollama.remote), (expected, True))
+
+    def test_refused(self):
+        for url in (
+            "http://ollama.example.lan",
+            "ftp://ollama.example.lan",
+            "https://",
+            "https://user@ollama.example.lan",
+            "https://user:password@ollama.example.lan",
+            "https://@ollama.example.lan",
+            "https://ollama.example.lan/ollama",
+            "https://ollama.example.lan?",
+            "https://ollama.example.lan?a=b",
+            "https://ollama.example.lan#",
+            "https://ollama.example.lan#a",
+            "https://ollama.example.lan%40other",
+            "https://ollama.example.lan\\@other",
+            "https://ollama.example.lan\n",
+            "https://ollama.example.lan:port",
+        ):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                vs.Ollama(url, "m", allow_remote=True)
+
+    def test_loopback_is_unchanged_by_the_flag(self):
+        for allow in (False, True):
+            ollama = vs.Ollama("http://localhost", "m", allow_remote=allow)
+            self.assertEqual((ollama.url, ollama.remote), ("http://127.0.0.1:11434", False))
+
+    def test_off_by_default(self):
+        for url in ("https://ollama.example.lan", "https://127.0.0.1"):
+            with self.assertRaises(ValueError):
+                vs.Ollama(url, "m")
+
+
 class ProtocolTest(unittest.TestCase):
     def test_session(self):
         config = vs.Config("/nonexistent", "/nonexistent", PLUGIN, FakeOllama())
@@ -441,6 +659,12 @@ class MainTest(unittest.TestCase):
         execv, serve = self.run_main([])
         execv.assert_not_called()
         serve.assert_called_once()
+
+    def test_the_sandbox_rerun_keeps_the_remote_flag(self):
+        for extra in ([], ["--allow-remote-ollama"]):
+            execv, _ = self.run_main(["--bwrap", "/x/bwrap", *extra])
+            rerun = execv.call_args.args[1]
+            self.assertEqual("--allow-remote-ollama" in rerun, bool(extra))
 
 
 if __name__ == "__main__":

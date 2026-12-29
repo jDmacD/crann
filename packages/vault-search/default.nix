@@ -7,6 +7,7 @@
 {
   lib,
   makeWrapper,
+  openssl,
   python311,
   stdenvNoCC,
   claudeObsidianSrc,
@@ -39,6 +40,8 @@ stdenvNoCC.mkDerivation {
   '';
 
   doInstallCheck = true;
+  # For the TLS tests' throwaway certificate.
+  nativeInstallCheckInputs = [ openssl ];
   installCheckPhase = ''
     runHook preInstallCheck
     CLAUDE_OBSIDIAN_SRC=${claudeObsidianSrc} HOME=$TMPDIR python3 -B -m unittest -v test_vault_search

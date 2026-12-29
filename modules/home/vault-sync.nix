@@ -281,6 +281,13 @@
         '';
       };
 
+      searchUrlIsLocal =
+        builtins.match "http://(localhost|127\\.0\\.0\\.1|\\[::1])(:[0-9]+)?/?" cfg.search.ollamaUrl
+        != null;
+      searchUrlIsRemote =
+        cfg.search.allowRemoteOllama
+        && builtins.match "https://[^/@?#%[:space:]]+/?" cfg.search.ollamaUrl != null;
+
       # The vault, cache and sandbox are fixed here; extra options and the
       # subcommand (`serve`, `index`) come from the caller.
       #
@@ -313,6 +320,7 @@
               "--depth"
               (toString cfg.search.depth)
             ]
+            ++ lib.optional cfg.search.allowRemoteOllama "--allow-remote-ollama"
             ++ lib.optionals cfg.search.sandbox [
               "--bwrap"
               "${pkgs.bubblewrap}/bin/bwrap"
@@ -491,8 +499,21 @@
             type = lib.types.str;
             default = "http://127.0.0.1:11434";
             description = ''
-              This host's Ollama, for embeddings. Loopback only. Where nothing
-              answers, search uses keywords alone.
+              This host's Ollama, for embeddings: http on loopback, unless
+              `allowRemoteOllama` is set. Where nothing answers, search uses
+              keywords alone.
+            '';
+          };
+
+          allowRemoteOllama = lib.mkOption {
+            type = lib.types.bool;
+            default = false;
+            description = ''
+              Also accept an `https` root URL elsewhere in `ollamaUrl`. Queries
+              and vault text are sent there, so set it only with the user's
+              approval of that server. The server must report cloud disabled
+              and hold the model itself, else search uses keywords alone. A
+              remote URL requires `sandbox = false`.
             '';
           };
 
@@ -534,12 +555,12 @@
             message = "crann.vault-sync.search needs Linux (bubblewrap and systemd).";
           }
           {
-            assertion =
-              cfg.search.enable
-              ->
-                builtins.match "http://(localhost|127\\.0\\.0\\.1|\\[::1])(:[0-9]+)?/?" cfg.search.ollamaUrl
-                != null;
-            message = "crann.vault-sync.search.ollamaUrl must be http on loopback.";
+            assertion = cfg.search.enable -> searchUrlIsLocal || searchUrlIsRemote;
+            message = "crann.vault-sync.search.ollamaUrl must be http on loopback, or, with search.allowRemoteOllama, an https root URL.";
+          }
+          {
+            assertion = cfg.search.enable && searchUrlIsRemote -> !cfg.search.sandbox;
+            message = "crann.vault-sync.search: a remote ollamaUrl requires search.sandbox = false (the sandbox has no DNS or certificate files).";
           }
         ];
 
