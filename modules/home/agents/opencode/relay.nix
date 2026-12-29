@@ -12,9 +12,9 @@
 # OpenCode only: `escalate` (watch → bridge session), `notify_admiral`
 # (push through Home Assistant, with quiet hours and a rate limit) and, with
 # relay.incidents.command, `list_open_incidents` and `log_incident`; with
-# relay.usage.command, the read-only `crew_usage`. It also has the read-only
-# `watch_session`, which watch sessions are denied. Agents whose rules don't
-# start from deny can call it unless told otherwise.
+# relay.usage.command, the read-only `crew_usage`; with relay.bridge.agent,
+# the read-only `watch_session`, which the relay refuses to any session not
+# running as that agent.
 #
 # With relay.reports.tokenFile it also serves GET /reports, a read-only feed
 # for a TV, under that token alone, and adds `post_report`.

@@ -337,7 +337,7 @@ describe("bridge MCP", () => {
     expect(init.result.capabilities.tools).toEqual({});
     expect((await rpc({ jsonrpc: "2.0", method: "notifications/initialized" })).status).toBe(202);
     const list = (await (await rpc({ jsonrpc: "2.0", id: 2, method: "tools/list" })).json()) as any;
-    expect(list.result.tools.map((t: any) => t.name)).toEqual(["escalate", "notify_admiral", "watch_session"]);
+    expect(list.result.tools.map((t: any) => t.name)).toEqual(["escalate", "notify_admiral"]);
     const unknown = (await (await rpc({ jsonrpc: "2.0", id: 3, method: "resources/list" })).json()) as any;
     expect(unknown.error.code).toBe(-32601);
   });
@@ -415,7 +415,7 @@ describe("crew_usage", () => {
 
   test("listed only when configured, as read-only", async () => {
     const tools = (await setup().send("tools/list")).tools;
-    expect(tools.map((t: any) => t.name)).toEqual(["escalate", "notify_admiral", "crew_usage", "watch_session"]);
+    expect(tools.map((t: any) => t.name)).toEqual(["escalate", "notify_admiral", "crew_usage"]);
     expect(tools[2].annotations).toEqual({ readOnlyHint: true });
     const res = (await (
       await handle(post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "crew_usage", arguments: {} } }))
@@ -475,9 +475,9 @@ describe("incident tools", () => {
   }
 
   test("only listed when configured", async () => {
-    expect(await setup().list()).toEqual(["escalate", "notify_admiral", "list_open_incidents", "log_incident", "watch_session"]);
+    expect(await setup().list()).toEqual(["escalate", "notify_admiral", "list_open_incidents", "log_incident"]);
     const plain = (await (await handle(post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list" }))).json()) as any;
-    expect(plain.result.tools).toHaveLength(3);
+    expect(plain.result.tools).toHaveLength(2);
   });
 
   test("list_open_incidents runs --open", async () => {
@@ -809,15 +809,16 @@ describe("watch.opencode", () => {
     expect(s.st.load().groups["grafana/g"].pending).toBeUndefined();
   });
 
-  test("escalate points the watch at watch_session", async () => {
+  test("escalate doesn't claim the Captain can read a split session without watch_session", async () => {
     const res = (await (await setup().r(post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list" }))).json()) as any;
-    expect(res.result.tools[0].inputSchema.properties.session.description).toContain("`watch_session`");
+    expect(res.result.tools[0].inputSchema.properties.session.description).toContain("can't open your session");
   });
 });
 
 describe("watch_session", () => {
   class Server extends FakeOpencode {
     meta = new Map<string, Record<string, string>>();
+    agents = new Map<string, string>();
     pages = new Map<string, any[]>();
     older: string | undefined;
     hang = false;
@@ -827,7 +828,7 @@ describe("watch_session", () => {
       if (this.hang) return new Promise<never>(() => {});
       const metadata = this.meta.get(id);
       if (!metadata) throw new OpencodeError(404, "not found");
-      return { metadata };
+      return { agent: this.agents.get(id), metadata };
     }
     async listMessages(id: string, page: { limit: number; cursor?: string }) {
       this.calls.push(`messages ${id} ${page.limit} ${page.cursor ?? "-"}`);
@@ -838,12 +839,13 @@ describe("watch_session", () => {
 
   const said = (text: string, at = 0) => ({ type: "user", text, time: { created: at } });
 
-  function setup(split = false) {
+  function setup(split = false, bridgeAgent: string | null = "captain") {
     const dir = mkdtempSync(join(tmpdir(), "relay-read-"));
     const main = new Server();
     const watch = split ? new Server() : main;
     const st = new StateStore(join(dir, "state.json"));
-    const base = config(join(dir, "state.json"));
+    const plain = config(join(dir, "state.json"));
+    const base = { ...plain, bridge: { ...plain.bridge, agent: bridgeAgent } };
     const r = createRelay({
       config: split ? { ...base, watch: { ...base.watch, opencode: { url: "http://decks" } } } : base,
       opencode: main,
@@ -856,6 +858,10 @@ describe("watch_session", () => {
     main.meta.set("ses_bridge", { starship: "bridge" });
     main.meta.set("ses_mine", {});
     main.meta.set("ses_crew", {});
+    main.meta.set("ses_noagent", {});
+    main.agents.set("ses_bridge", "captain");
+    main.agents.set("ses_mine", "captain");
+    main.agents.set("ses_crew", "engineering");
     watch.meta.set("ses_watch", { starship: "watch", group: "grafana/g" });
     watch.meta.set("ses_patrol", { starship: "watch", group: "patrol/media-1" });
     watch.pages.set("ses_watch", [said("second", 2000), said("first", 1000)]);
@@ -881,9 +887,90 @@ describe("watch_session", () => {
     }
   });
 
-  test("the Captain's own sessions and subagents may call it", async () => {
-    const { call } = setup();
-    for (const caller of ["ses_mine", "ses_crew"]) expect((await call({ session: "ses_watch" }, caller)).error).toBe(false);
+  test("only a session running as the bridge agent may call it", async () => {
+    for (const split of [false, true]) {
+      const { main, call } = setup(split);
+      expect((await call({ session: "ses_watch" }, "ses_mine")).error).toBe(false);
+      // Another agent, no agent, and an agent the relay doesn't know.
+      for (const [caller, agent] of [["ses_crew", null], ["ses_noagent", null], ["ses_mine", "build"], ["ses_mine", "who"]]) {
+        if (agent) main.agents.set(caller!, agent);
+        const res = await call({ session: "ses_watch" }, caller);
+        expect(res.error).toBe(true);
+        expect(res.text).toContain("for the bridge");
+      }
+    }
+  });
+
+  test("the bridge session is looked up too: its agent can be switched", async () => {
+    const { main, call } = setup();
+    expect((await call({ session: "ses_watch" })).error).toBe(false);
+    main.agents.set("ses_bridge", "build");
+    expect((await call({ session: "ses_watch" })).error).toBe(true);
+    main.meta.delete("ses_bridge");
+    expect((await call({ session: "ses_watch" })).error).toBe(true);
+  });
+
+  test("a watch session is refused even on the bridge agent", async () => {
+    const { main, call } = setup();
+    main.agents.set("ses_watch", "captain");
+    expect((await call({ session: "ses_watch" }, "ses_watch")).error).toBe(true);
+  });
+
+  test("without a bridge agent the tool isn't offered or callable", async () => {
+    const { r, main, call } = setup(false, null);
+    const res = (await (await r(post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list" }))).json()) as any;
+    expect(res.result.tools.map((t: any) => t.name)).not.toContain("watch_session");
+    expect(res.result.tools[0].inputSchema.properties.session.description).not.toContain("watch_session");
+    expect((await call({ session: "ses_watch" })).text).toContain("unknown tool");
+    expect(main.calls).toEqual([]);
+  });
+
+  test("escalate points the watch at watch_session", async () => {
+    const { r } = setup();
+    const res = (await (await r(post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list" }))).json()) as any;
+    expect(res.result.tools[0].inputSchema.properties.session.description).toContain("`watch_session`");
+    const tool = res.result.tools.find((t: any) => t.name === "watch_session");
+    expect(tool.description).toContain("may hold secrets");
+  });
+
+  test("masks the obvious secret shapes, and says that isn't all of them", async () => {
+    const { watch, call } = setup();
+    // Built here so that no scanner takes them for real ones.
+    const tail = "A1b2C3d4E5f6G7h8I9j0K1l2";
+    const secrets = [`ghp_${tail}`, `github_pat_${tail}`, `sk-ant-api03-${tail}`, `glsa_${tail}_0a1b2c3d`, `opaque-${tail}`];
+    const [ghp, pat, ant, grafana, opaque] = secrets;
+    const key = (end: boolean) =>
+      `-----BEGIN OPENSSH ${"PRIVATE"} KEY-----\nKEYBODY${tail}\n${end ? `-----END OPENSSH ${"PRIVATE"} KEY-----` : ""}`;
+    watch.pages.set("ses_watch", [
+      said(key(false)),
+      said(`${ghp} ${pat}\n${key(true)}\nafter the key`),
+      {
+        type: "assistant",
+        time: { created: 0 },
+        content: [
+          {
+            type: "tool",
+            name: "shell",
+            state: {
+              status: "completed",
+              input: { headers: { Authorization: `Bearer ${opaque}` } },
+              content: [{ type: "text", text: `${ant} ${grafana}` }],
+            },
+          },
+        ],
+      },
+    ]);
+    const { text } = await call({ session: "ses_watch" });
+    for (const secret of [...secrets, `KEYBODY${tail}`]) expect(text).not.toContain(secret);
+    expect(text).toContain("after the key");
+    expect(text).toContain("Bearer [masked]");
+    expect(text).toContain("some common shapes are masked, not all");
+  });
+
+  test("a secret across the cut is masked, not half shown", async () => {
+    const { watch, call } = setup();
+    watch.pages.set("ses_watch", [said(`${"x".repeat(1990)} ghp_${"Z".repeat(36)}`)]);
+    expect((await call({ session: "ses_watch" })).text).not.toContain("ghp_");
   });
 
   test("tool calls, shortened, and the closing tag can't be forged", async () => {
@@ -1106,7 +1193,7 @@ describe("feed", () => {
     expect((await handle(new Request("http://relay/reports"))).status).toBe(405);
     const rpc = async (method: string, params?: unknown) =>
       ((await (await handle(post("/mcp", { jsonrpc: "2.0", id: 1, method, params }))).json()) as any).result;
-    expect((await rpc("tools/list")).tools.map((t: any) => t.name)).toEqual(["escalate", "notify_admiral", "watch_session"]);
+    expect((await rpc("tools/list")).tools.map((t: any) => t.name)).toEqual(["escalate", "notify_admiral"]);
     expect((await rpc("tools/call", { name: "post_report", arguments: { title: "t" } })).isError).toBe(true);
     await rpc("tools/call", { name: "escalate", arguments: { summary: "x" } });
     await handle.reportsSettled();
