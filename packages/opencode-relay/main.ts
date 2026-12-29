@@ -45,6 +45,9 @@ Bun.serve({
   port: config.listen.port,
   maxRequestBodySize: MAX_BODY,
   fetch: relay,
+  // Bun drops a connection idle for 10 s by default, before a timed-out
+  // delivery to a hung watch server could answer 502.
+  ...(watch ? { idleTimeout: 60 } : {}),
 });
 
 // Held notifications go out as a digest once quiet hours end.

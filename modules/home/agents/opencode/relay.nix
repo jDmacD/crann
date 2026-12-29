@@ -578,8 +578,8 @@
               description = ''
                 A second OpenCode server for watch and patrol sessions. The
                 bridge session, escalations and the notification button stay
-                with relay.opencodeUrl. null: one server for everything. With
-                it set, /healthz answers 503 when either server doesn't.
+                with relay.opencodeUrl. null: one server for everything. GET
+                /readyz names a server that doesn't answer.
               '';
             };
 

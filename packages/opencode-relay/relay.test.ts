@@ -642,12 +642,13 @@ describe("watch.opencode", () => {
       reportsToken: Buffer.from("feed"),
       log: () => {},
       lookupTimeoutMs: 20,
+      deliveryTimeoutMs: 40,
     });
     const send = async (path: string, body: unknown) => {
       const res = await r(post(path, body));
       return { status: res.status, session: res.ok ? ((await res.json()) as any).session : "" };
     };
-    const health = () => r(new Request("http://relay/healthz"));
+    const health = () => r(new Request("http://relay/readyz"));
     return { r, main, watch, st, send, health };
   }
 
@@ -687,10 +688,12 @@ describe("watch.opencode", () => {
     main.down = true;
     const res = await r(new Request("http://relay/healthz"));
     expect([res.status, await res.text()]).toEqual([200, "ok"]);
+    const ready = await r(new Request("http://relay/readyz"));
+    expect([ready.status, await ready.text()]).toEqual([503, "OpenCode server not answering: opencode"]);
     expect(other.calls).toBe(0);
   });
 
-  test("one server down leaves the other working, and healthz names it", async () => {
+  test("one server down leaves the other working, and readyz names it", async () => {
     for (const which of ["main", "watch"] as const) {
       const s = setup();
       s[which].down = true;
@@ -736,17 +739,81 @@ describe("watch.opencode", () => {
     expect(watch.sessions.has(w.session)).toBe(true);
   });
 
-  test("cull lists and archives on the watch server only", async () => {
-    const { r, main, watch } = setup();
+  // Gives a fake server idle sessions to list and archive.
+  function idle(server: Server, sessions: { id: string; metadata: Record<string, string> }[]) {
     const archived: string[] = [];
-    const old = [{ id: "ses_w", metadata: { starship: "watch" }, updated: 0 }];
-    (watch as any).listSessions = async () => old.filter((x) => !archived.includes(x.id));
-    (watch as any).archiveSession = async (id: string) => void archived.push(id);
-    (main as any).listSessions = async () => {
-      throw new Error("not this one");
+    (server as any).listSessions = async () => sessions.filter((x) => !archived.includes(x.id)).map((x) => ({ ...x, updated: 0 }));
+    (server as any).archiveSession = async (id: string) => void archived.push(id);
+    return archived;
+  }
+
+  test("cull also archives old watch sessions on the bridge's server, and nothing else there", async () => {
+    const { r, main, watch } = setup();
+    const onWatch = idle(watch, [{ id: "ses_w", metadata: { starship: "watch" } }]);
+    const onMain = idle(main, [
+      { id: "ses_legacy", metadata: { starship: "watch", group: "grafana/g" } },
+      { id: "ses_bridge", metadata: { starship: "bridge" } },
+      { id: "ses_mine", metadata: {} },
+    ]);
+    expect(await r.cull()).toBe(2);
+    expect(onWatch).toEqual(["ses_w"]);
+    expect(onMain).toEqual(["ses_legacy"]);
+  });
+
+  test("cull carries on when one server fails", async () => {
+    for (const which of ["main", "watch"] as const) {
+      const s = setup();
+      const onMain = idle(s.main, [{ id: "ses_a", metadata: { starship: "watch" } }]);
+      const onWatch = idle(s.watch, [{ id: "ses_b", metadata: { starship: "watch" } }]);
+      (s[which] as any).listSessions = async () => {
+        throw new Error("down");
+      };
+      expect(await s.r.cull()).toBe(1);
+      expect(which === "main" ? onWatch : onMain).toHaveLength(1);
+    }
+  });
+
+  test("healthz stays a plain liveness check with a server down", async () => {
+    const s = setup();
+    s.watch.down = true;
+    const res = await s.r(new Request("http://relay/healthz"));
+    expect([res.status, await res.text()]).toEqual([200, "ok"]);
+  });
+
+  test("a hung watch server answers 502, queued deliveries too", async () => {
+    const s = setup();
+    s.watch.hang = true;
+    const all = await Promise.all(["a", "b", "c"].map((g) => s.send("/grafana", firing(g))));
+    expect(all.map((x) => x.status)).toEqual([502, 502, 502]);
+    s.watch.hang = false;
+    expect((await s.send("/grafana", firing("a"))).status).toBe(200);
+  });
+
+  test("a lost answer: the retry uses the same session, instructions again", async () => {
+    const s = setup();
+    const synthetic = s.watch.synthetic.bind(s.watch);
+    // The server takes the message but never answers.
+    s.watch.synthetic = async (id: string, text: string) => {
+      await synthetic(id, text);
+      await new Promise<never>(() => {});
     };
-    expect(await r.cull()).toBe(1);
-    expect(archived).toEqual(["ses_w"]);
+    expect((await s.send("/grafana", firing("g"))).status).toBe(502);
+    s.watch.synthetic = synthetic;
+    expect((await s.send("/grafana", firing("g"))).status).toBe(200);
+    expect(s.watch.sessions.size).toBe(1);
+    const [session] = s.watch.sessions.values();
+    expect(session.messages).toHaveLength(2);
+    expect(session.messages[1]).toStartWith("You are the watch.");
+    expect(s.st.load().groups["grafana/g"].pending).toBeUndefined();
+  });
+
+  test("escalate doesn't claim the Captain can read a split watch session", async () => {
+    const description = async (r: ReturnType<typeof createRelay>) => {
+      const res = (await (await r(post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list" }))).json()) as any;
+      return res.result.tools[0].inputSchema.properties.session.description as string;
+    };
+    expect(await description(setup().r)).toContain("can't open your session");
+    expect(await description(handle)).toContain("can read your session");
   });
 });
 
