@@ -814,7 +814,12 @@ class Columns(Case):
 
 @unittest.skipUnless(os.environ.get("OPENCODE_USAGE_SCRATCH") == "1", "needs a scratch PostgreSQL")
 class Scratch(Case):
-    """The SQL and the grants on a real server, as PG* says. Never `metrics`."""
+    """The SQL and the grants on a real server, as PG* says. Never `metrics`.
+
+    A throwaway server: `initdb -E UTF8` (in SQL_ASCII, text comes back as
+    bytes), a superuser, OPENCODE_USAGE_SCRATCH=1. PGHOST as a socket folder
+    must be short: a socket's path may be at most 107 bytes.
+    """
 
     SQL_TYPES = {int: "bigint", float: "double precision", bool: "boolean", str: "text"}
     ROLE = "opencode_usage_scratch"
@@ -825,6 +830,9 @@ class Scratch(Case):
 
         self.admin = psycopg.connect(autocommit=True)
         self.addCleanup(self.admin.close)
+        # First: in another encoding the name below wouldn't compare as text.
+        [encoding] = self.admin.execute("SHOW server_encoding").fetchone()
+        self.assertEqual(encoding, "UTF8")
         [name] = self.admin.execute("SELECT current_database()").fetchone()
         self.assertNotEqual(name, "metrics")
         tables = []
@@ -842,22 +850,84 @@ class Scratch(Case):
         self.addCleanup(self.admin.execute, f"DROP ROLE {self.ROLE}")
         self.addCleanup(self.admin.execute, f"DROP TABLE {', '.join(tables)}")
 
-    def connect(self):
+    # Not `connect`: that is Case's SQLite connection, which setUp and add() use.
+    def role_connection(self):
         connection = ou.pg_connect(None)
-        connection.execute(f"SET ROLE {self.ROLE}")
-        connection.commit()
+        try:
+            connection.execute(f"SET ROLE {self.ROLE}")
+            connection.commit()
+        except BaseException:
+            connection.close()
+            raise
         return connection
 
-    def test_export_then_dry_run(self):
-        self.add("msg_1", data(caps=True))
-        for now in (NOW, NOW + 60):
-            self.assertTrue(ou.export_postgres([self.db], PRICES, self.state, "troi", now, self.connect, fetch_ecb))
+    def send(self, now):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            ok = ou.export_postgres([self.db], PRICES, self.state, "troi", now, self.role_connection, fetch_ecb)
+        return ok, err.getvalue()
+
+    def compare(self):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            self.assertTrue(ou.dry_run([self.db], PRICES, "troi", NOW, self.connect))
-        self.assertIn("4 match, 0 new, 0 mismatch", out.getvalue())
-        [row] = self.admin.execute("SELECT count(*) FROM opencode_usage_tag").fetchall()
-        self.assertEqual(row, (1,))
+            ok = ou.dry_run([self.db], PRICES, "troi", NOW, self.role_connection)
+        return ok, out.getvalue()
+
+    def counts(self, suffix=""):
+        return [
+            self.admin.execute(f"SELECT count(*) FROM {table}{suffix}").fetchone()[0]
+            for table in ("opencode_usage", "opencode_cap", "opencode_exporter")
+        ]
+
+    def test_export_grants_dry_run_and_conflicts(self):
+        import psycopg
+
+        self.add("msg_1", data(caps=True))
+
+        # One usage row, a cap row per window, one heartbeat.
+        self.assertEqual(self.send(NOW), (True, ""))
+        self.assertEqual(self.counts(), [1, 2, 1])
+        self.assertEqual(self.counts("_tag"), [1, 2, 1])
+        # Again: every tag insert conflicts and adds nothing, the data is sent.
+        self.assertEqual(self.send(NOW + 60), (True, ""))
+        self.assertEqual(self.counts(), [2, 4, 2])
+        self.assertEqual(self.counts("_tag"), [1, 2, 1])
+        [stored] = self.admin.execute("SELECT tag_id FROM opencode_exporter_tag").fetchone()
+        self.assertEqual(stored, ou.tag_id({"host": "troi", "db": "opencode.db"}))
+
+        with contextlib.closing(self.role_connection()) as connection:
+            for sql in (
+                "SELECT * FROM opencode_usage",
+                "DELETE FROM opencode_usage",
+                "DELETE FROM opencode_usage_tag",
+                "UPDATE opencode_usage_tag SET host = 'x'",
+            ):
+                with self.assertRaises(psycopg.errors.InsufficientPrivilege, msg=sql):
+                    connection.execute(sql)
+                connection.rollback()
+
+        # The dry run needs no more than SELECT on the tag tables.
+        data_tables = ", ".join(ou.TABLES)
+        tag_tables = ", ".join(f"{table}_tag" for table in ou.TABLES)
+        self.admin.execute(f"REVOKE INSERT ON {data_tables}, {tag_tables} FROM {self.ROLE}")
+        ok, out = self.compare()
+        self.assertTrue(ok, out)
+        self.assertIn("4 match, 0 new, 0 mismatch", out)
+        self.admin.execute(f"GRANT INSERT ON {data_tables}, {tag_tables} TO {self.ROLE}")
+
+        # Other tags under a tag_id: fail, and roll back the tag added before it.
+        self.admin.execute("DELETE FROM opencode_usage_tag")
+        self.admin.execute("UPDATE opencode_exporter_tag SET host = 'other'")
+        ok, out = self.compare()
+        self.assertFalse(ok)
+        self.assertIn("2 match, 1 new, 1 mismatch", out)
+        state = ou.load_json(os.path.join(self.state, "state.json"))
+        ok, err = self.send(NOW + 120)
+        self.assertFalse(ok)
+        self.assertIn("does not match", err)
+        self.assertEqual(self.counts(), [2, 4, 2])
+        self.assertEqual(self.counts("_tag"), [0, 2, 1])
+        self.assertEqual(ou.load_json(os.path.join(self.state, "state.json")), state)
 
 
 if __name__ == "__main__":
