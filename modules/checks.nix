@@ -38,7 +38,7 @@ in
                 }
               ];
             };
-            relay = home: home.config.systemd.user.services.opencode-relay.Service.ExecStart;
+            relay = home: toString home.config.systemd.user.services.opencode-relay.Service.ExecStart;
             search = home: home.config.programs.mcp.servers.vault.command;
           in
           pkgs.runCommand "crann-module-defaults" { nativeBuildInputs = [ pkgs.jq ]; } ''
