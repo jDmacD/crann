@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 import vault_search as vs
 
@@ -416,6 +417,30 @@ class SandboxTest(unittest.TestCase):
         expected["/v/.vault-meta"] = "--ro-bind-try"
         self.assertEqual(self.binds(False), {**expected, "/c": "--ro-bind"})
         self.assertEqual(self.binds(True), {**expected, "/c": "--bind"})
+
+
+class MainTest(unittest.TestCase):
+    ARGS = ["--vault", "/v", "--plugin", "/p", "--cache"]
+
+    def run_main(self, extra):
+        with tempfile.TemporaryDirectory() as cache:
+            with mock.patch.object(vs.os, "execv", side_effect=SystemExit) as execv:
+                with mock.patch.object(vs, "serve") as serve:
+                    try:
+                        vs.main([*self.ARGS, cache, *extra, "serve"])
+                    except SystemExit:
+                        pass
+        return execv, serve
+
+    def test_with_bwrap_it_reruns_inside_the_sandbox(self):
+        execv, serve = self.run_main(["--bwrap", "/x/bwrap"])
+        self.assertEqual(execv.call_args.args[0], "/x/bwrap")
+        serve.assert_not_called()
+
+    def test_without_bwrap_it_serves_in_this_process(self):
+        execv, serve = self.run_main([])
+        execv.assert_not_called()
+        serve.assert_called_once()
 
 
 if __name__ == "__main__":

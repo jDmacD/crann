@@ -283,28 +283,41 @@
 
       # The vault, cache and sandbox are fixed here; extra options and the
       # subcommand (`serve`, `index`) come from the caller.
+      #
+      # search.sandbox = false drops --bwrap, for a container without the
+      # capabilities bubblewrap needs. Lost: vault-search (and the plugin's
+      # retrieve.py it runs) then sees every file and environment variable its
+      # caller does, can write wherever the caller can, the vault included,
+      # and shares its process namespace. In its place there is only the
+      # container: what isn't mounted or passed into it stays out of reach,
+      # but nothing separates vault-search from the agent's own files and
+      # secrets. Network access is the same either way.
       vault-search = pkgs.writeShellScriptBin "vault-search" ''
         exec ${lib.getExe cfg.search.package} ${
-          lib.escapeShellArgs [
-            "--vault"
-            cfg.path
-            "--cache"
-            "${config.xdg.cacheHome}/vault-search"
-            "--plugin"
-            "${obsidian.source}"
-            "--ollama-url"
-            cfg.search.ollamaUrl
-            "--model"
-            cfg.search.model
-            "--mode"
-            cfg.search.mode
-            "--k"
-            (toString cfg.search.k)
-            "--depth"
-            (toString cfg.search.depth)
-            "--bwrap"
-            "${pkgs.bubblewrap}/bin/bwrap"
-          ]
+          lib.escapeShellArgs (
+            [
+              "--vault"
+              cfg.path
+              "--cache"
+              "${config.xdg.cacheHome}/vault-search"
+              "--plugin"
+              "${obsidian.source}"
+              "--ollama-url"
+              cfg.search.ollamaUrl
+              "--model"
+              cfg.search.model
+              "--mode"
+              cfg.search.mode
+              "--k"
+              (toString cfg.search.k)
+              "--depth"
+              (toString cfg.search.depth)
+            ]
+            ++ lib.optionals cfg.search.sandbox [
+              "--bwrap"
+              "${pkgs.bubblewrap}/bin/bwrap"
+            ]
+          )
         } "$@"
       '';
 
@@ -433,6 +446,19 @@
             );
             defaultText = lib.literalExpression "crann.packages.\${system}.vault-search";
             description = "The vault-search package.";
+          };
+
+          sandbox = lib.mkOption {
+            type = lib.types.bool;
+            default = true;
+            description = ''
+              Run vault-search inside bubblewrap, seeing only the Nix store, the
+              vault's wiki/ and .vault-meta/ (read-only) and its cache, with an
+              empty environment. Turn off only where bubblewrap can't run, such
+              as a container with all capabilities dropped: the container is
+              then the only boundary, and vault-search can read and write
+              whatever its caller can.
+            '';
           };
 
           mode = lib.mkOption {

@@ -12,7 +12,9 @@ the vault. Embeddings live in a SQLite file in the cache directory, which only
 `index` writes. With --bwrap the program re-runs itself in a sandbox that sees
 the Nix store, the vault's wiki/ and .vault-meta/ (read-only) and the cache.
 The sandbox shares the host's network to reach Ollama; that only loopback is
-used is enforced here (loopback_url), not by the sandbox.
+used is enforced here (loopback_url), not by the sandbox. Without --bwrap
+there is no sandbox: whatever runs this program (e.g. a container) is then the
+only limit on what it and retrieve.py can read and write.
 """
 
 import argparse
