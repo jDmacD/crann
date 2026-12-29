@@ -16,8 +16,9 @@ used is enforced here (loopback_url), not by the sandbox.
 --allow-remote-ollama also accepts an https Ollama elsewhere (remote_url),
 which gets no text until it reports cloud disabled and the model local. The
 sandbox has none of the host's DNS or certificate files, so a remote Ollama
-needs no sandbox. Without --bwrap there is no sandbox: whatever runs this program (e.g. a container) is then the
-only limit on what it and retrieve.py can read and write.
+needs no sandbox. Without --bwrap there is no sandbox: whatever runs this
+program (e.g. a container) is then the only limit on what it and retrieve.py
+can read and write.
 """
 
 import argparse
