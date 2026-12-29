@@ -12,7 +12,9 @@
 # OpenCode only: `escalate` (watch → bridge session), `notify_admiral`
 # (push through Home Assistant, with quiet hours and a rate limit) and, with
 # relay.incidents.command, `list_open_incidents` and `log_incident`; with
-# relay.usage.command, the read-only `crew_usage`.
+# relay.usage.command, the read-only `crew_usage`. It also has the read-only
+# `watch_session`, which watch sessions are denied. Agents whose rules don't
+# start from deny can call it unless told otherwise.
 #
 # With relay.reports.tokenFile it also serves GET /reports, a read-only feed
 # for a TV, under that token alone, and adds `post_report`.
@@ -144,7 +146,14 @@
             ]
             ++ lib.optional (cfg.mcp.enable && cfg.reports.tokenFile != null) "bridge_post_report"
           )
-      ++ cfg.watch.extraPermissions;
+      ++ cfg.watch.extraPermissions
+      # Last, so no allowTools wildcard offers it: the bridge's tool for
+      # reading watch sessions.
+      ++ lib.optional cfg.mcp.enable {
+        action = "bridge_watch_session";
+        resource = "*";
+        effect = "deny";
+      };
 
       template = s: permissions: {
         inherit (s)
