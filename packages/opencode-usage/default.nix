@@ -2,14 +2,17 @@
 # (crann.telegraf-host.opencodeUsage) and the relay's crew_usage report
 # (crann.agents.opencode.relay.usage); see opencode_usage.py.
 #
-# Python standard library only. The tests run at build time on synthetic
-# databases.
+# Python's standard library, and psycopg for `export --to postgres`. The tests
+# run at build time on synthetic databases.
 {
   lib,
   makeWrapper,
   python3,
   stdenvNoCC,
 }:
+let
+  python = python3.withPackages (ps: [ ps.psycopg ]);
+in
 stdenvNoCC.mkDerivation {
   pname = "opencode-usage";
   version = "0.1.0";
@@ -25,7 +28,7 @@ stdenvNoCC.mkDerivation {
 
   nativeBuildInputs = [
     makeWrapper
-    python3
+    python
   ];
 
   dontBuild = true;
@@ -36,7 +39,7 @@ stdenvNoCC.mkDerivation {
     runHook preInstall
     install -Dm644 opencode_usage.py $out/share/opencode-usage/opencode_usage.py
     install -Dm644 prices.json $out/share/opencode-usage/prices.json
-    makeWrapper ${lib.getExe python3} $out/bin/opencode-usage \
+    makeWrapper ${lib.getExe' python "python3"} $out/bin/opencode-usage \
       --add-flags "-I -B -X utf8 $out/share/opencode-usage/opencode_usage.py"
     runHook postInstall
   '';
@@ -46,6 +49,8 @@ stdenvNoCC.mkDerivation {
     runHook preInstallCheck
     HOME=$TMPDIR python3 -B -m unittest -v test_opencode_usage
     $out/bin/opencode-usage --help >/dev/null
+    # As the wrapper runs it: -I must still find psycopg and libpq.
+    ${lib.getExe' python "python3"} -I -c 'import psycopg'
     runHook postInstallCheck
   '';
 
