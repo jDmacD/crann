@@ -17,21 +17,32 @@ Telegraf restarts while the database is unreachable. So besides the 15-minute
 overlap of every run, a pass every 6 hours re-sends the last 48 hours. Lines
 older than that pass reaches are not recovered; deleting state.json
 re-sends everything from the last 27 days.
+
+`export --to postgres` writes the same rows straight into the tables that
+Telegraf created, for a host whose Telegraf can't read the database. The
+connection comes from libpq's PG* variables. A database's state is saved only
+after its transaction commits. A run is stopped after 50 s, and one that finds
+another still writing exits 0 at once. `--series-host` fills the `host` tag: it names
+the series, not the machine. A row is one message per set of tags, so changing
+it (or a `--db` name) counts the last 27 days twice.
 """
 
 import argparse
+import contextlib
+import fcntl
 import json
 import math
 import os
 import pwd
 import re
+import signal
 import sqlite3
 import sys
 import time
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ElementTree
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 ECB_URL = "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml"
 FRANKFURTER_URL = "https://api.frankfurter.dev/v1/latest?base=USD&symbols=EUR"
@@ -46,6 +57,20 @@ BACKFILL_MS = 27 * DAY_MS
 FETCH_TIMEOUT_S = 5
 FETCH_RETRY_S = 900
 BUSY_TIMEOUT_S = 10
+CONNECT_TIMEOUT_S = 10
+STATEMENT_TIMEOUT_MS = 40_000
+# A `--to postgres` run ends within this, before the next one is due.
+RUN_CAP_S = 50
+# A peer that has gone silent is given up on in about half a minute or less.
+TCP_OPTIONS = {
+    "keepalives": 1,
+    "keepalives_idle": 10,
+    "keepalives_interval": 5,
+    "keepalives_count": 3,
+    "tcp_user_timeout": 20_000,  # ms
+}
+SERIES_HOST = re.compile(r"[A-Za-z0-9._-]{1,64}")
+DB_NAME = re.compile(r"[A-Za-z0-9._-]{1,64}")
 
 # `export` labels messages created from this time on by their relay session;
 # older ones keep the message's own agent. agent is a tag, so re-sending an
@@ -68,6 +93,46 @@ TOKEN_FIELDS = (
     "cache_read_tokens",
     "cache_write_tokens",
 )
+
+# The columns of the tables as Telegraf created them: (tags, fields and their
+# types: int is bigint, float double precision, bool boolean, str text).
+# `--to postgres` can't add columns (its role has no ALTER), so anything not
+# listed here is an error. A new one needs the table altered first.
+TABLES = {
+    "opencode_usage": (
+        ("host", "db", "provider", "model", "agent", "billing"),
+        {
+            "message_id": str,
+            "session_id": str,
+            "parent_session_id": str,
+            **{f: int for f in TOKEN_FIELDS},
+            "usd": float,
+            "list_usd": float,
+            "eur": float,
+            "eur_per_usd": float,
+            "rate_date": str,
+            "price_known": bool,
+            "has_tokens": bool,
+            "failed": bool,
+            "opencode_version": str,
+        },
+    ),
+    "opencode_cap": (
+        ("host", "db", "window"),
+        {"utilization": float, "resets_at": int, "status": str, "message_id": str, "opencode_version": str},
+    ),
+    "opencode_exporter": (
+        ("host", "db"),
+        {
+            "last_message_age_s": int,
+            "last_claude_message_age_s": int,
+            "last_cap_age_s": int,
+            "no_token_messages_24h": int,
+            "unknown_price_messages_24h": int,
+            "rate_age_days": int,
+        },
+    ),
+}
 
 _CAP_COLUMNS = ",\n".join(
     f"  json_extract(m.data, '$.native.rateLimit.unifiedWindows.{w}.{key}') AS {w}_{key}"
@@ -332,9 +397,14 @@ def _plain(value):
     return "".join(c if c.isprintable() else " " for c in str(value))[:200]
 
 
-def escape_tag(value):
+def tag_value(value):
+    """A tag's value as it is stored, before line-protocol escaping."""
     # A trailing backslash would swallow the separator that follows.
-    text = _plain(value).replace("\\", "/") or "unknown"
+    return _plain(value).replace("\\", "/") or "unknown"
+
+
+def escape_tag(value):
+    text = tag_value(value)
     return text.replace(",", "\\,").replace("=", "\\=").replace(" ", "\\ ")
 
 
@@ -355,7 +425,8 @@ def line(measurement, tags, fields, time_ms):
     return f"{measurement}{tag_text} {field_text} {time_ms * 1_000_000}"
 
 
-def usage_lines(db, m, prices, rate):
+def usage_records(db, m, prices, rate):
+    """(measurement, tags, fields, time_ms) for one message."""
     known, usd, listed = cost(prices, m)
     # Every field is always sent (the views need the columns), except money
     # without a price or a rate. Value types decide the column types: ints
@@ -382,7 +453,7 @@ def usage_lines(db, m, prices, rate):
         "agent": m["label"] if m["time_created"] >= LABELS_SINCE_MS else m["agent"],
         "billing": m["billing"],
     }
-    yield line("opencode_usage", tags, fields, m["time_created"])
+    yield "opencode_usage", tags, fields, m["time_created"]
     for window, cap in m["caps"].items():
         fields = {
             "utilization": cap["utilization"],
@@ -391,61 +462,291 @@ def usage_lines(db, m, prices, rate):
             "message_id": m["message_id"],
             "opencode_version": m["opencode_version"],
         }
-        yield line("opencode_cap", {"db": db, "window": window}, fields, m["time_created"])
+        yield "opencode_cap", {"db": db, "window": window}, fields, m["time_created"]
 
 
 # ---------- export ----------
 
 
+def parse_db(spec):
+    """(name, path) of "NAME=PATH", or of a path, named after its file.
+
+    A path may hold "=" too: only what looks like a name before the first one
+    is taken as one (write "./a=b.db" for a relative path that does).
+    """
+    name, separator, path = spec.partition("=")
+    if separator and DB_NAME.fullmatch(name):
+        return name, path
+    return os.path.basename(spec), spec
+
+
+def export_database(db, path, previous, prices, rate, now_s):
+    """(records, new state entry) of one database."""
+    now_ms = int(now_s * 1000)
+    out = []
+    watermark = previous.get("watermark")
+    oldest = now_ms - BACKFILL_MS
+    emit_since = oldest if watermark is None else min(watermark, now_ms - OVERLAP_MS)
+    # Missing, invalid or in the future: due. The backfill counts as one.
+    resent = _number(previous.get("resent"))
+    if watermark is None or resent is None or not 0 <= now_ms - resent < RESEND_EVERY_MS:
+        emit_since = min(emit_since, now_ms - RESEND_WINDOW_MS)
+        resent = now_ms
+    # One scan for both: what to send, and the last 24 h for the health line.
+    rows = read_messages(path, min(emit_since, now_ms - DAY_MS), oldest)
+    last = dict(previous.get("last", {}))
+    no_tokens = unknown = 0
+    for m in rows:
+        created = m["time_created"]
+        seen = ["message"]
+        if m["provider"] == "claude-agent":
+            seen.append("claude_message")
+        if m["caps"]:
+            seen.append("cap")
+        for kind in seen:
+            last[kind] = max(last.get(kind, 0), created)
+        if created >= now_ms - DAY_MS:
+            no_tokens += not m["has_tokens"]
+            unknown += not cost(prices, m)[0]
+        if m["time_updated"] >= emit_since:
+            out.extend(usage_records(db, m, prices, rate))
+    health = {
+        f"last_{kind}_age_s": max(0, (now_ms - last[kind]) // 1000) if kind in last else None
+        for kind in ("message", "claude_message", "cap")
+    }
+    health["no_token_messages_24h"] = no_tokens
+    health["unknown_price_messages_24h"] = unknown
+    if rate is not None:
+        today = datetime.fromtimestamp(now_s, timezone.utc).date()
+        health["rate_age_days"] = (today - date.fromisoformat(rate["rate_date"])).days
+    out.append(("opencode_exporter", {"db": db}, health, now_ms))
+    return out, {"watermark": now_ms, "resent": resent, "last": last}
+
+
 def export(databases, prices, state_dir, now_s, fetch=_fetch):
     """(lines, new state). The caller saves the state once the lines are out."""
-    now_ms = int(now_s * 1000)
     state_path = os.path.join(state_dir, "state.json")
     state = load_json(state_path)
     rate = exchange_rate(state_dir, now_s, fetch)
     out = []
-    for path in databases:
-        db = os.path.basename(path)
+    for db, path in map(parse_db, databases):
         key = os.path.abspath(path)
-        previous = state.get(key, {})
-        watermark = previous.get("watermark")
-        oldest = now_ms - BACKFILL_MS
-        emit_since = oldest if watermark is None else min(watermark, now_ms - OVERLAP_MS)
-        # Missing, invalid or in the future: due. The backfill counts as one.
-        resent = _number(previous.get("resent"))
-        if watermark is None or resent is None or not 0 <= now_ms - resent < RESEND_EVERY_MS:
-            emit_since = min(emit_since, now_ms - RESEND_WINDOW_MS)
-            resent = now_ms
-        # One scan for both: what to send, and the last 24 h for the health line.
-        rows = read_messages(path, min(emit_since, now_ms - DAY_MS), oldest)
-        last = dict(previous.get("last", {}))
-        no_tokens = unknown = 0
-        for m in rows:
-            created = m["time_created"]
-            seen = ["message"]
-            if m["provider"] == "claude-agent":
-                seen.append("claude_message")
-            if m["caps"]:
-                seen.append("cap")
-            for kind in seen:
-                last[kind] = max(last.get(kind, 0), created)
-            if created >= now_ms - DAY_MS:
-                no_tokens += not m["has_tokens"]
-                unknown += not cost(prices, m)[0]
-            if m["time_updated"] >= emit_since:
-                out.extend(usage_lines(db, m, prices, rate))
-        health = {
-            f"last_{kind}_age_s": max(0, (now_ms - last[kind]) // 1000) if kind in last else None
-            for kind in ("message", "claude_message", "cap")
-        }
-        health["no_token_messages_24h"] = no_tokens
-        health["unknown_price_messages_24h"] = unknown
-        if rate is not None:
-            today = datetime.fromtimestamp(now_s, timezone.utc).date()
-            health["rate_age_days"] = (today - date.fromisoformat(rate["rate_date"])).days
-        out.append(line("opencode_exporter", {"db": db}, health, now_ms))
-        state[key] = {"watermark": now_ms, "resent": resent, "last": last}
+        records, state[key] = export_database(db, path, state.get(key, {}), prices, rate, now_s)
+        out.extend(line(*record) for record in records)
     return out, state
+
+
+# ---------- PostgreSQL ----------
+
+
+def fnv1a64(data):
+    value = 0xCBF29CE484222325
+    for byte in data:
+        value = ((value ^ byte) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return value
+
+
+def tag_id(tags):
+    """Telegraf's GetTagID (plugins/outputs/postgresql/utils/utils.go).
+
+    It must be the same number: the rollups tell messages apart by tag_id, so
+    another one for the same tags would count a message twice.
+    """
+    data = b"".join(f"{k}\0{v}\0".encode() for k, v in sorted(tags.items()))
+    value = fnv1a64(data)
+    return value - (1 << 64) if value >= 1 << 63 else value
+
+
+def db_row(series_host, record):
+    """A record as it is stored: (table, tags, fields, time_ms)."""
+    table, tags, fields, time_ms = record
+    tag_columns, types = TABLES[table]
+    tags = {k: tag_value(v) for k, v in {**tags, "host": series_host}.items()}
+    if set(tags) != set(tag_columns):
+        raise UsageError(f"{table}: unexpected tags {sorted(tags)}")
+    values = {}
+    for key, value in fields.items():
+        if value is None:
+            continue
+        if type(value) is not types.get(key):
+            raise UsageError(f"{table}: no {type(value).__name__} column {key}")
+        values[key] = _plain(value) if isinstance(value, str) else value
+    return table, tags, values, time_ms
+
+
+def _quoted(columns):
+    # "window" is a reserved word.
+    return ", ".join(f'"{c}"' for c in columns)
+
+
+def _insert_sql(table, columns):
+    return f'INSERT INTO "{table}" ({_quoted(columns)}) VALUES ({", ".join(["%s"] * len(columns))})'
+
+
+def lookup_tags(cursor, table, tags):
+    """("new" | "match" | "mismatch", tag_id, stored rows). Only reads.
+
+    A mismatch is either other tags under this tag_id, or these tags under
+    another one (Telegraf computes something else than tag_id() does).
+    """
+    columns = TABLES[table][0]
+    ident = tag_id(tags)
+    values = [tags[c] for c in columns]
+    where = " AND ".join(f'"{c}" = %s' for c in columns)
+    cursor.execute(
+        f'SELECT {_quoted(("tag_id", *columns))} FROM "{table}_tag" WHERE "tag_id" = %s OR ({where})',
+        [ident, *values],
+    )
+    stored = [tuple(row) for row in cursor.fetchall()]
+    if not stored:
+        return "new", ident, stored
+    return "match" if stored == [(ident, *values)] else "mismatch", ident, stored
+
+
+def add_tags(cursor, table, tags):
+    """The tag_id, after making sure the tag table holds these tags under it."""
+    columns = TABLES[table][0]
+    cursor.execute(
+        _insert_sql(f"{table}_tag", ("tag_id", *columns)) + ' ON CONFLICT ("tag_id") DO NOTHING',
+        [tag_id(tags), *[tags[c] for c in columns]],
+    )
+    status, ident, stored = lookup_tags(cursor, table, tags)
+    if status != "match":
+        raise UsageError(f"{table}_tag: tag_id {ident} for {tags} does not match the stored {stored}")
+    return ident
+
+
+def write_rows(connection, rows):
+    """All rows in one transaction."""
+    batches = {}
+    idents = {}
+    with connection.cursor() as cursor:
+        for table, tags, fields, time_ms in rows:
+            key = (table, *sorted(tags.items()))
+            if key not in idents:
+                idents[key] = add_tags(cursor, table, tags)
+            when = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(milliseconds=time_ms)
+            batches.setdefault(table, []).append([when, idents[key], *[fields.get(c) for c in TABLES[table][1]]])
+        for table, batch in batches.items():
+            cursor.executemany(_insert_sql(table, ("time", "tag_id", *TABLES[table][1])), batch)
+    connection.commit()
+
+
+def pg_connect(password_file):
+    """A connection as the PG* variables describe it."""
+    # Only this route needs it.
+    import psycopg
+
+    options = {
+        "connect_timeout": CONNECT_TIMEOUT_S,
+        "options": f"-c statement_timeout={STATEMENT_TIMEOUT_MS}",
+        "application_name": "opencode-usage",
+        **TCP_OPTIONS,
+    }
+    if password_file:
+        with open(password_file, encoding="utf-8") as f:
+            options["password"] = f.read().rstrip("\n")
+    return psycopg.connect(**options)
+
+
+def _failed(db, err):
+    print(f"opencode-usage: {db}: {type(err).__name__}: {str(err)[:300]}", file=sys.stderr)
+
+
+def export_postgres(databases, prices, state_dir, series_host, now_s, connect, fetch=_fetch):
+    """Writes each database's rows and saves its state. False if any failed."""
+    state_path = os.path.join(state_dir, "state.json")
+    state = load_json(state_path)
+    rate = exchange_rate(state_dir, now_s, fetch)
+    ok = True
+    for db, path in map(parse_db, databases):
+        key = os.path.abspath(path)
+        try:
+            records, entry = export_database(db, path, state.get(key, {}), prices, rate, now_s)
+            rows = [db_row(series_host, record) for record in records]
+            connection = connect()
+            try:
+                write_rows(connection, rows)
+            finally:
+                # Without a commit this rolls back.
+                connection.close()
+            state[key] = entry
+            save_json(state_path, state)
+        except Exception as err:  # one database must not stop the others
+            _failed(db, err)
+            ok = False
+    return ok
+
+
+def dry_run(databases, prices, series_host, now_s, connect):
+    """Compares the tags of the last 27 days with the tag tables, writing
+    nothing. False on a mismatch or a database that failed."""
+    ok = True
+    for db, path in map(parse_db, databases):
+        try:
+            # With no state, export_database emits the whole backfill window.
+            # No exchange rate either: tags depend on neither.
+            records, _ = export_database(db, path, {}, prices, None, now_s)
+            combinations = {}
+            for record in records:
+                table, tags, _, _ = db_row(series_host, record)
+                combinations[(table, *sorted(tags.items()))] = (table, tags)
+            connection = connect()
+            try:
+                connection.read_only = True
+                found = []
+                with connection.cursor() as cursor:
+                    for _, (table, tags) in sorted(combinations.items()):
+                        found.append((table, tags, *lookup_tags(cursor, table, tags)))
+            finally:
+                connection.close()
+        except Exception as err:
+            _failed(db, err)
+            ok = False
+            continue
+        count = {status: sum(f[2] == status for f in found) for status in ("match", "new", "mismatch")}
+        print(f"{db}: {count['match']} match, {count['new']} new, {count['mismatch']} mismatch")
+        for table, tags, status, ident, stored in found:
+            if status != "match":
+                print(f"  {status} {table} tag_id={ident} tags={json.dumps(tags, sort_keys=True)} stored={stored}")
+        ok = ok and not count["mismatch"]
+    return ok
+
+
+@contextlib.contextmanager
+def run_cap():
+    """Ends the process if the block takes more than RUN_CAP_S.
+
+    It exits on the spot rather than raising: unwinding could wait on the very
+    connection that hangs. A database's state is saved only after its commit,
+    and the server rolls back what wasn't committed.
+    """
+
+    def expired(signum, frame):
+        os.write(2, f"opencode-usage: stopped after {RUN_CAP_S} s; uncommitted rows are sent next time\n".encode())
+        os._exit(1)
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.alarm(RUN_CAP_S)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+@contextlib.contextmanager
+def run_lock(state_dir):
+    """True if this run holds the state folder's lock, False if another does."""
+    os.makedirs(state_dir, mode=0o700, exist_ok=True)
+    # The kernel drops the lock with the process, however it ends.
+    with open(os.path.join(state_dir, "postgres.lock"), "a", encoding="utf-8") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
 
 
 # ---------- report ----------
@@ -465,7 +766,7 @@ def report(databases, prices, state_dir, days, now_s, fetch=_fetch):
     caps = {}
     totals = {"claude_api_equivalent": 0.0, "mistral_spend": 0.0}
     total_key = {"subscription": "claude_api_equivalent", "payg": "mistral_spend"}
-    for path in databases:
+    for _, path in map(parse_db, databases):
         for m in read_messages(path, read_since, read_since):
             for window, cap in m["caps"].items():
                 if window not in caps or m["time_created"] > caps[window][0]:
@@ -553,23 +854,63 @@ def main(argv=None, prices_path=None):
     home = default_home()
     parser = argparse.ArgumentParser(prog="opencode-usage", allow_abbrev=False)
     common = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-    common.add_argument("--db", action="append", help="OpenCode database (repeatable)")
+    common.add_argument(
+        "--db",
+        action="append",
+        metavar="[NAME=]PATH",
+        help="OpenCode database (repeatable); NAME is its db tag, by default the file name",
+    )
     common.add_argument("--state-dir", default=os.path.join(home, ".local/state/opencode-usage"))
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("export", parents=[common], allow_abbrev=False)
+    exporter = commands.add_parser("export", parents=[common], allow_abbrev=False)
+    exporter.add_argument("--to", choices=("line", "postgres"), default="line")
+    exporter.add_argument(
+        "--series-host",
+        help="postgres: the host tag. A series name, not this machine's: changing it counts 27 days twice",
+    )
+    exporter.add_argument("--password-file", help="postgres: file with the role's password")
+    exporter.add_argument("--dry-run", action="store_true", help="postgres: only compare tags with the tag tables")
     summary = commands.add_parser("report", parents=[common], allow_abbrev=False)
     summary.add_argument("--days", type=_days, default=7)
     args = parser.parse_args(argv)
 
     databases = args.db or [os.path.join(home, ".local/share/opencode/opencode.db")]
-    if len({os.path.basename(p) for p in databases}) != len(databases):
-        parser.error("databases need distinct file names: the name is the db tag")
+    parsed = [parse_db(spec) for spec in databases]
+    if not all(path for _, path in parsed):
+        parser.error("--db needs a path")
+    if len({name for name, _ in parsed}) != len(parsed):
+        parser.error("databases need distinct names (--db NAME=PATH): the name is the db tag")
+    postgres = args.command == "export" and args.to == "postgres"
+    if postgres:
+        if not args.series_host or not SERIES_HOST.fullmatch(args.series_host):
+            parser.error("--to postgres needs --series-host (letters, digits, '.', '_', '-')")
+    elif args.command == "export" and (args.series_host or args.password_file or args.dry_run):
+        parser.error("--series-host, --password-file and --dry-run need --to postgres")
     prices_path = prices_path or os.path.join(os.path.dirname(os.path.abspath(__file__)), "prices.json")
     try:
         prices = load_prices(prices_path)
         if args.command == "report":
             result = report(databases, prices, args.state_dir, args.days, time.time())
             print(json.dumps(result, separators=(",", ":")))
+        elif postgres:
+
+            def connect():
+                return pg_connect(args.password_file)
+
+            with run_cap():
+                if args.dry_run:
+                    # Writes nothing, not even a lock file.
+                    ok = dry_run(databases, prices, args.series_host, time.time(), connect)
+                else:
+                    with run_lock(args.state_dir) as locked:
+                        if not locked:
+                            # Not a failure: the run that holds the lock delivers.
+                            print("opencode-usage: another run is still going; nothing done", file=sys.stderr)
+                            return 0
+                        ok = export_postgres(
+                            databases, prices, args.state_dir, args.series_host, time.time(), connect
+                        )
+            return 0 if ok else 1
         else:
             lines, state = export(databases, prices, args.state_dir, time.time())
             sys.stdout.write("".join(f"{x}\n" for x in lines))

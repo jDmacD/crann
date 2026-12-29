@@ -2,9 +2,13 @@ import contextlib
 import io
 import json
 import os
+import re
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import opencode_usage as ou
 
@@ -549,6 +553,472 @@ class Labels(Case):
         rows = ou.report([self.db], PRICES, self.state, 1, NOW, fetch_ecb)["rows"]
         self.assertEqual(sorted(r["agent"] for r in rows), ["patrol-media", "watch"])
         self.assertEqual(set(self.sent(now=NOW).values()), {"build"})
+
+
+class Unchanged(Case):
+    """Telegraf's route: the exact bytes, as before `--to postgres`."""
+
+    def test_the_line_protocol(self):
+        self.add("msg_1", data(caps=True))
+        t = (NOW_MS - 60000) * 1_000_000
+        cap = (
+            f'utilization=0.25,resets_at={NOW + 3600}i,status="allowed",message_id="msg_1",'
+            f'opencode_version="2.5.1" {t}'
+        )
+        self.assertEqual(
+            self.export(),
+            [
+                "opencode_usage,agent=engineering,billing=subscription,db=opencode.db,model=sonnet,"
+                'provider=claude-agent message_id="msg_1",session_id="ses_1",parent_session_id="",'
+                "input_tokens=1000i,output_tokens=500i,reasoning_tokens=100i,cache_read_tokens=20000i,"
+                f"cache_write_tokens=2000i,usd=0.015,list_usd=0.015,eur={0.015 * 0.8!r},eur_per_usd=0.8,"
+                'rate_date="2026-12-24",price_known=true,has_tokens=true,failed=false,'
+                f'opencode_version="2.5.1" {t}',
+                f"opencode_cap,db=opencode.db,window=five_hour {cap}",
+                f"opencode_cap,db=opencode.db,window=seven_day {cap}",
+                "opencode_exporter,db=opencode.db last_message_age_s=60i,last_claude_message_age_s=60i,"
+                "last_cap_age_s=60i,no_token_messages_24h=0i,unknown_price_messages_24h=0i,rate_age_days=1i "
+                f"{NOW_MS * 1_000_000}",
+            ],
+        )
+
+
+class FakeDatabase:
+    """Just enough of a psycopg connection. Holds what was committed."""
+
+    def __init__(self):
+        self.tags = {}  # table -> {tag_id: values}
+        self.rows = {}  # table -> [values]
+        self.statements = []
+        self.fail = None  # a db name whose writes fail
+
+    def connect(self):
+        return FakeConnection(self)
+
+
+class FakeConnection:
+    def __init__(self, database):
+        self.database = database
+        self.tags = {t: dict(v) for t, v in database.tags.items()}
+        self.rows = []
+        self.names = set()
+
+    def cursor(self):
+        return contextlib.nullcontext(self)
+
+    def execute(self, sql, params):
+        self.database.statements.append(sql)
+        table = re.search(r'(?:INTO|FROM) "(\w+)"', sql).group(1)
+        stored = self.tags.setdefault(table, {})
+        ident, *values = params
+        if sql.startswith("INSERT"):
+            stored.setdefault(ident, tuple(values))
+            self.names.add(values[1])  # host, db, ...
+        else:
+            self.found = [(i, *v) for i, v in stored.items() if i == ident or v == tuple(values)]
+
+    def fetchall(self):
+        return self.found
+
+    def executemany(self, sql, rows):
+        self.database.statements.append(sql)
+        if self.database.fail in self.names:
+            raise OSError("connection lost")
+        self.rows.append((re.search(r'INTO "(\w+)"', sql).group(1), rows))
+
+    def commit(self):
+        self.database.tags = self.tags
+        for table, rows in self.rows:
+            self.database.rows.setdefault(table, []).extend(rows)
+
+    def close(self):
+        pass
+
+
+class TagId(unittest.TestCase):
+    def test_published_fnv_vectors(self):
+        self.assertEqual(ou.fnv1a64(b""), 0xCBF29CE484222325)
+        self.assertEqual(ou.fnv1a64(b"a"), 0xAF63DC4C8601EC8C)
+        self.assertEqual(ou.fnv1a64(b"foobar"), 0x85944171F73967E8)
+
+    def test_a_known_tag_id(self):
+        # FNV-1a over "a\0b\0": above 2**63, so negative as an int64.
+        self.assertEqual(ou.tag_id({"a": "b"}), -0x54BF287DF2BF7F8A)
+
+    def test_keys_are_sorted_and_host_is_included(self):
+        u = ou.fnv1a64(b"db\x00opencode.db\x00host\x00troi\x00")
+        self.assertEqual(
+            ou.tag_id({"host": "troi", "db": "opencode.db"}),
+            int.from_bytes(u.to_bytes(8, "big"), "big", signed=True),
+        )
+
+    def test_values_are_normalised_but_not_escaped(self):
+        record = ("opencode_cap", {"db": "a b,c=d\\", "window": "x\ny"}, {}, 0)
+        self.assertEqual(ou.db_row("troi", record)[1], {"host": "troi", "db": "a b,c=d/", "window": "x y"})
+
+
+class TwoDatabases(Case):
+    """decks and bridge: two files, both named opencode.db."""
+
+    def setUp(self):
+        super().setUp()
+        self.add("msg_bridge", data(caps=True))
+        first = self.db
+        os.mkdir(os.path.join(self.tmp.name, "decks"))
+        self.db = os.path.join(self.tmp.name, "decks", "opencode.db")
+        with contextlib.closing(sqlite3.connect(first)) as source, contextlib.closing(sqlite3.connect(self.db)) as copy:
+            source.backup(copy)
+            with copy:
+                copy.execute("UPDATE session_message SET id = 'msg_decks'")
+        self.specs = [f"opencode.db={first}", f"decks.db={self.db}"]
+        self.database = FakeDatabase()
+
+    def send(self, now=NOW):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            ok = ou.export_postgres(self.specs, PRICES, self.state, "troi", now, self.database.connect, fetch_ecb)
+        return ok, err.getvalue()
+
+    def saved(self):
+        return sorted(ou.load_json(os.path.join(self.state, "state.json")))
+
+    def stored_dbs(self, table="opencode_usage"):
+        tags = self.database.tags[f"{table}_tag"]
+        return sorted(tags[row[1]][1] for row in self.database.rows[table])
+
+    def main(self, *argv):
+        ou.save_json(os.path.join(self.state, "rate.json"), {"attempted": 10**11})
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(ou.time, "time", return_value=NOW):
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = ou.main([*argv, "--state-dir", self.state])
+        return code, out.getvalue()
+
+    def test_export_and_report_take_both(self):
+        flags = ["--db", self.specs[0], "--db", self.specs[1]]
+        code, out = self.main("export", *flags)
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            [x.split("db=")[1].split(",")[0].split(" ")[0] for x in of(out.splitlines(), "opencode_usage")],
+            ["opencode.db", "decks.db"],
+        )
+        code, out = self.main("report", *flags)
+        self.assertEqual((code, json.loads(out)["rows"][0]["messages"]), (0, 2))
+
+    def test_names_must_differ_and_series_host_is_required(self):
+        paths = [spec.split("=", 1)[1] for spec in self.specs]
+        for argv in (
+            ["export", "--db", paths[0], "--db", paths[1]],
+            ["report", "--db", paths[0], "--db", paths[1]],
+            ["export", "--to", "postgres", "--db", paths[0]],
+            ["export", "--dry-run", "--db", paths[0]],
+        ):
+            with self.assertRaises(SystemExit, msg=argv):
+                self.main(*argv)
+
+    def test_rows_and_state(self):
+        self.assertEqual(self.send(), (True, ""))
+        self.assertEqual(self.stored_dbs(), ["decks.db", "opencode.db"])
+        self.assertEqual(self.stored_dbs("opencode_exporter"), ["decks.db", "opencode.db"])
+        self.assertEqual(len(self.saved()), 2)
+        for table, tags in self.database.tags.items():
+            columns = ou.TABLES[table.removesuffix("_tag")][0]
+            for ident, values in tags.items():
+                self.assertEqual(ident, ou.tag_id(dict(zip(columns, values))))
+                self.assertEqual(values[0], "troi")
+
+    def test_a_failed_write_keeps_the_state(self):
+        self.send()
+        path = os.path.join(self.state, "state.json")
+        before = ou.load_json(path)
+
+        def down():
+            raise OSError("timeout")
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(ou.export_postgres(self.specs, PRICES, self.state, "troi", NOW + 60, down, fetch_ecb))
+        self.assertEqual(ou.load_json(path), before)
+
+    def test_a_failed_insert_commits_nothing_for_that_database(self):
+        self.database.fail = "decks.db"
+        ok, err = self.send()
+        self.assertFalse(ok)
+        self.assertIn("decks.db", err)
+        self.assertEqual(self.stored_dbs(), ["opencode.db"])
+        self.assertEqual(self.saved(), [os.path.abspath(self.specs[0].split("=", 1)[1])])
+        # The next run delivers it.
+        self.database.fail = None
+        self.assertTrue(self.send(NOW + 60)[0])
+        self.assertIn("decks.db", self.stored_dbs())
+
+    def test_a_broken_database_does_not_stop_the_other(self):
+        self.specs[0] = "opencode.db=" + os.path.join(self.tmp.name, "missing.db")
+        ok, err = self.send()
+        self.assertFalse(ok)
+        self.assertIn("opencode.db", err)
+        self.assertEqual(self.stored_dbs(), ["decks.db"])
+        self.assertEqual(self.saved(), [os.path.abspath(self.db)])
+
+    def test_other_tags_under_the_tag_id_fail_loudly(self):
+        tags = {"host": "troi", "db": "opencode.db"}
+        self.database.tags["opencode_exporter_tag"] = {ou.tag_id(tags): ("other", "opencode.db")}
+        ok, err = self.send()
+        self.assertFalse(ok)
+        self.assertIn("does not match", err)
+        self.assertEqual(self.stored_dbs(), ["decks.db"])
+
+    def test_the_same_tags_under_another_tag_id_fail_loudly(self):
+        self.database.tags["opencode_exporter_tag"] = {1: ("troi", "opencode.db")}
+        ok, err = self.send()
+        self.assertFalse(ok)
+        self.assertIn("does not match", err)
+
+    def test_dry_run_only_reads(self):
+        def run():
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ok = ou.dry_run(self.specs, PRICES, "troi", NOW, self.database.connect)
+            return ok, out.getvalue()
+
+        ok, out = run()
+        self.assertTrue(ok)
+        self.assertIn("opencode.db: 0 match, 4 new, 0 mismatch", out)
+        self.send()
+        del self.database.statements[:]
+        ok, out = run()
+        self.assertTrue(ok)
+        self.assertIn("decks.db: 4 match, 0 new, 0 mismatch", out)
+        self.assertTrue(all(s.startswith("SELECT") and '_tag"' in s for s in self.database.statements))
+        self.database.tags["opencode_exporter_tag"] = {1: ("troi", "opencode.db")}
+        ok, out = run()
+        self.assertFalse(ok)
+        self.assertIn("opencode.db: 3 match, 0 new, 1 mismatch", out)
+
+
+class Runs(Case):
+    """`--to postgres` as a whole run: the lock, the cap and the dry run."""
+
+    FLAGS = ["export", "--to", "postgres", "--series-host", "troi"]
+    # The second database's connection never comes; the cap is shortened.
+    HANGS = """
+import sys, time
+import test_opencode_usage as t
+
+database, calls = t.FakeDatabase(), []
+
+def connect(password_file):
+    calls.append(1)
+    if len(calls) == 2:
+        time.sleep(60)
+    return database.connect()
+
+t.ou.pg_connect = connect
+t.ou.RUN_CAP_S = 3
+time.time = lambda: t.NOW
+sys.exit(t.ou.main(sys.argv[1:]))
+"""
+
+    def setUp(self):
+        super().setUp()
+        # No exchange rate is fetched from a test.
+        ou.save_json(os.path.join(self.state, "rate.json"), {"attempted": 10**11})
+
+    def main(self, *flags):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(ou.time, "time", return_value=NOW):
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = ou.main([*self.FLAGS, *flags, "--db", self.db, "--state-dir", self.state])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_an_overlapping_run_does_nothing(self):
+        self.add("msg_1", data())
+        database = FakeDatabase()
+        with mock.patch.object(ou, "pg_connect", return_value=database.connect()) as connect:
+            with ou.run_lock(self.state) as locked:
+                self.assertTrue(locked)
+                code, _, err = self.main()
+            self.assertEqual(code, 0)
+            self.assertIn("another run is still going", err)
+            connect.assert_not_called()
+            self.assertFalse(os.path.exists(os.path.join(self.state, "state.json")))
+            # The lock is free again.
+            self.assertEqual(self.main()[0], 0)
+            connect.assert_called_once()
+
+    def test_a_hanging_run_is_stopped_and_keeps_what_it_committed(self):
+        self.add("msg_1", data())
+        other = os.path.join(self.tmp.name, "other.db")
+        with contextlib.closing(sqlite3.connect(self.db)) as source, contextlib.closing(sqlite3.connect(other)) as copy:
+            source.backup(copy)
+        flags = [*self.FLAGS, "--db", self.db, "--db", other, "--state-dir", self.state]
+        run = subprocess.run(
+            [sys.executable, "-B", "-c", self.HANGS, *flags], cwd=HERE, capture_output=True, text=True, timeout=30
+        )
+        self.assertEqual(run.returncode, 1, run.stderr)
+        self.assertIn("stopped after 3 s", run.stderr)
+        self.assertEqual(list(ou.load_json(os.path.join(self.state, "state.json"))), [os.path.abspath(self.db)])
+        with ou.run_lock(self.state) as locked:
+            self.assertTrue(locked)
+
+    def test_the_dry_run_covers_the_backfill_window(self):
+        self.add("msg_26d", data(model="old-model"), age_s=26 * 86400)
+        self.add("msg_28d", data(model="gone-model"), age_s=28 * 86400)
+        # State from earlier runs must not narrow it.
+        ou.save_json(os.path.join(self.state, "state.json"), {os.path.abspath(self.db): {"watermark": NOW_MS}})
+        with mock.patch.object(ou, "pg_connect", return_value=FakeDatabase().connect()):
+            code, out, err = self.main("--dry-run")
+        self.assertEqual(code, 0, err)
+        self.assertIn("old-model", out)
+        self.assertNotIn("gone-model", out)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "postgres.lock")))
+
+    def test_only_a_name_before_the_equals_sign_is_a_name(self):
+        for spec, expected in (
+            ("decks.db=/data/opencode.db", ("decks.db", "/data/opencode.db")),
+            ("decks.db=/data/a=b.db", ("decks.db", "/data/a=b.db")),
+            ("/data/a=b/opencode.db", ("opencode.db", "/data/a=b/opencode.db")),
+            ("./a=b.db", ("a=b.db", "./a=b.db")),
+            ("my data=1.db", ("my data=1.db", "my data=1.db")),
+            ("=x.db", ("=x.db", "=x.db")),
+        ):
+            self.assertEqual(ou.parse_db(spec), expected)
+
+
+class Columns(Case):
+    """The role can't add columns, so a new tag or field must fail here."""
+
+    def test_the_exporter_sends_exactly_the_frozen_columns(self):
+        self.add("msg_1", data(caps=True))
+        records, _ = ou.export_database("opencode.db", self.db, {}, PRICES, {"eur_per_usd": 0.8, "rate_date": "2026-12-24"}, NOW)
+        seen = {}
+        for record in records:
+            table, tags, fields, _ = ou.db_row("troi", record)
+            self.assertEqual(set(tags), set(ou.TABLES[table][0]))
+            seen.setdefault(table, set()).update(fields)
+        self.assertEqual(seen, {table: set(types) for table, (_, types) in ou.TABLES.items()})
+
+    def test_unknown_columns_and_types_are_refused(self):
+        for tags, fields in (({}, {"new": 1}), ({}, {"resets_at": 1.0}), ({"new": "x"}, {})):
+            with self.assertRaises(ou.UsageError):
+                ou.db_row("troi", ("opencode_cap", {"db": "a", "window": "w", **tags}, fields, 0))
+
+
+@unittest.skipUnless(os.environ.get("OPENCODE_USAGE_SCRATCH") == "1", "needs a scratch PostgreSQL")
+class Scratch(Case):
+    """The SQL and the grants on a real server, as PG* says. Never `metrics`.
+
+    A throwaway server: `initdb -E UTF8` (in SQL_ASCII, text comes back as
+    bytes), a superuser, OPENCODE_USAGE_SCRATCH=1. PGHOST as a socket folder
+    must be short: a socket's path may be at most 107 bytes.
+    """
+
+    SQL_TYPES = {int: "bigint", float: "double precision", bool: "boolean", str: "text"}
+    ROLE = "opencode_usage_scratch"
+
+    def setUp(self):
+        super().setUp()
+        import psycopg
+
+        self.admin = psycopg.connect(autocommit=True)
+        self.addCleanup(self.admin.close)
+        # First: in another encoding the name below wouldn't compare as text.
+        [encoding] = self.admin.execute("SHOW server_encoding").fetchone()
+        self.assertEqual(encoding, "UTF8")
+        [name] = self.admin.execute("SELECT current_database()").fetchone()
+        self.assertNotEqual(name, "metrics")
+        tables = []
+        with self.admin.transaction():
+            self.admin.execute(f"CREATE ROLE {self.ROLE}")
+            for table, (tags, fields) in ou.TABLES.items():
+                columns = ", ".join(f'"{c}" {self.SQL_TYPES[t]}' for c, t in fields.items())
+                tag_columns = ", ".join(f'"{c}" text' for c in tags)
+                # Fails on an existing table, so nothing of anyone's is dropped.
+                self.admin.execute(f"CREATE TABLE {table} (time timestamptz, tag_id bigint, {columns})")
+                self.admin.execute(f"CREATE TABLE {table}_tag (tag_id bigint PRIMARY KEY, {tag_columns})")
+                self.admin.execute(f"GRANT INSERT ON {table} TO {self.ROLE}")
+                self.admin.execute(f"GRANT SELECT, INSERT ON {table}_tag TO {self.ROLE}")
+                tables += [table, f"{table}_tag"]
+        self.addCleanup(self.admin.execute, f"DROP ROLE {self.ROLE}")
+        self.addCleanup(self.admin.execute, f"DROP TABLE {', '.join(tables)}")
+
+    # Not `connect`: that is Case's SQLite connection, which setUp and add() use.
+    def role_connection(self):
+        connection = ou.pg_connect(None)
+        try:
+            connection.execute(f"SET ROLE {self.ROLE}")
+            connection.commit()
+        except BaseException:
+            connection.close()
+            raise
+        return connection
+
+    def send(self, now):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            ok = ou.export_postgres([self.db], PRICES, self.state, "troi", now, self.role_connection, fetch_ecb)
+        return ok, err.getvalue()
+
+    def compare(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            ok = ou.dry_run([self.db], PRICES, "troi", NOW, self.role_connection)
+        return ok, out.getvalue()
+
+    def counts(self, suffix=""):
+        return [
+            self.admin.execute(f"SELECT count(*) FROM {table}{suffix}").fetchone()[0]
+            for table in ("opencode_usage", "opencode_cap", "opencode_exporter")
+        ]
+
+    def test_export_grants_dry_run_and_conflicts(self):
+        import psycopg
+
+        self.add("msg_1", data(caps=True))
+
+        # One usage row, a cap row per window, one heartbeat.
+        self.assertEqual(self.send(NOW), (True, ""))
+        self.assertEqual(self.counts(), [1, 2, 1])
+        self.assertEqual(self.counts("_tag"), [1, 2, 1])
+        # Again: every tag insert conflicts and adds nothing, the data is sent.
+        self.assertEqual(self.send(NOW + 60), (True, ""))
+        self.assertEqual(self.counts(), [2, 4, 2])
+        self.assertEqual(self.counts("_tag"), [1, 2, 1])
+        [stored] = self.admin.execute("SELECT tag_id FROM opencode_exporter_tag").fetchone()
+        self.assertEqual(stored, ou.tag_id({"host": "troi", "db": "opencode.db"}))
+
+        with contextlib.closing(self.role_connection()) as connection:
+            for sql in (
+                "SELECT * FROM opencode_usage",
+                "DELETE FROM opencode_usage",
+                "DELETE FROM opencode_usage_tag",
+                "UPDATE opencode_usage_tag SET host = 'x'",
+            ):
+                with self.assertRaises(psycopg.errors.InsufficientPrivilege, msg=sql):
+                    connection.execute(sql)
+                connection.rollback()
+
+        # The dry run needs no more than SELECT on the tag tables.
+        data_tables = ", ".join(ou.TABLES)
+        tag_tables = ", ".join(f"{table}_tag" for table in ou.TABLES)
+        self.admin.execute(f"REVOKE INSERT ON {data_tables}, {tag_tables} FROM {self.ROLE}")
+        ok, out = self.compare()
+        self.assertTrue(ok, out)
+        self.assertIn("4 match, 0 new, 0 mismatch", out)
+        self.admin.execute(f"GRANT INSERT ON {data_tables}, {tag_tables} TO {self.ROLE}")
+
+        # Other tags under a tag_id: fail, and roll back the tag added before it.
+        self.admin.execute("DELETE FROM opencode_usage_tag")
+        self.admin.execute("UPDATE opencode_exporter_tag SET host = 'other'")
+        ok, out = self.compare()
+        self.assertFalse(ok)
+        self.assertIn("2 match, 1 new, 1 mismatch", out)
+        state = ou.load_json(os.path.join(self.state, "state.json"))
+        ok, err = self.send(NOW + 120)
+        self.assertFalse(ok)
+        self.assertIn("does not match", err)
+        self.assertEqual(self.counts(), [2, 4, 2])
+        self.assertEqual(self.counts("_tag"), [0, 2, 1])
+        self.assertEqual(ou.load_json(os.path.join(self.state, "state.json")), state)
 
 
 if __name__ == "__main__":
