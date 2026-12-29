@@ -461,7 +461,10 @@ class RemoteOllamaTest(VaultCase):
         self.trust(self.certificate)
 
     def trust(self, certificate):
-        patcher = mock.patch.dict(os.environ, {"SSL_CERT_FILE": certificate})
+        # nixpkgs' OpenSSL reads NIX_SSL_CERT_FILE first, and a Nix build sets
+        # it to a file that doesn't exist.
+        names = ("NIX_SSL_CERT_FILE", "SSL_CERT_FILE")
+        patcher = mock.patch.dict(os.environ, dict.fromkeys(names, certificate))
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -478,6 +481,14 @@ class RemoteOllamaTest(VaultCase):
         with self.assertRaises(vs.SemanticUnavailable):
             vs.build_index(self.vault, self.cache, ollama)
         self.assertNotIn("/api/embed", self.server.requests)
+
+    def assert_certificate_refused(self):
+        """Refused for the certificate, not for some other failure to connect."""
+        self.assert_nothing_sent(self.remote(), "Ollama unavailable")
+        with self.assertRaises(vs.SemanticUnavailable) as caught:
+            self.remote().digest()
+        self.assertIsInstance(caught.exception.__cause__.reason, ssl.SSLCertVerificationError)
+        self.assertEqual(self.server.requests, [])
 
     def test_index_and_search(self):
         vs.build_index(self.vault, self.cache, self.remote())
@@ -521,13 +532,11 @@ class RemoteOllamaTest(VaultCase):
 
     def test_untrusted_certificate(self):
         self.trust(os.devnull)
-        self.assert_nothing_sent(self.remote(), "Ollama unavailable")
-        self.assertEqual(self.server.requests, [])
+        self.assert_certificate_refused()
 
     def test_wrong_host_name(self):
         self.url = f"https://localhost:{self.server.server_port}"
-        self.assert_nothing_sent(self.remote(), "Ollama unavailable")
-        self.assertEqual(self.server.requests, [])
+        self.assert_certificate_refused()
 
     def test_redirect_is_not_followed(self):
         self.server.redirect = self.url + "/elsewhere"
