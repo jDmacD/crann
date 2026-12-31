@@ -5,8 +5,7 @@ opencode_usage, opencode_cap, opencode_exporter). `report --days N` prints a
 JSON summary computed straight from the database.
 
 `report` sees only what OpenCode still holds: a deleted session or message is
-gone from it, while rows already exported stay. Its `sessions` is counted per
-agent and model, so one session that used two models is in two rows.
+gone from it, while rows already exported stay.
 
 The database holds whole conversations. Only the columns and JSON paths named
 in MESSAGES_SQL are ever read: no titles, content or error text.
@@ -666,23 +665,25 @@ def write_rows(connection, rows):
     connection.commit()
 
 
-def mark_bridge_sessions(db, path, connection):
-    """Records which sessions are the relay's, in a transaction of its own.
+def mark_bridge_sessions(db, path, connect):
+    """Records which sessions are the relay's, on a connection of its own.
 
-    Never fails the run: the usage rows are committed by now. Without the table
-    nothing is written, and a later run catches up.
+    An error is only logged. Without the table nothing is written, and a later
+    run catches up.
     """
     try:
         sessions = read_bridge_sessions(path)
         if not sessions:
             return
-        with connection.cursor() as cursor:
-            cursor.execute(SESSION_KIND_EXISTS)
-            if not cursor.fetchone()[0]:
-                return
-            for session in sessions:
-                cursor.execute(SESSION_KIND_INSERT, [session, "bridge"])
-        connection.commit()
+        # Closing without a commit rolls back.
+        with contextlib.closing(connect()) as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(SESSION_KIND_EXISTS)
+                if not cursor.fetchone()[0]:
+                    return
+                for session in sessions:
+                    cursor.execute(SESSION_KIND_INSERT, [session, "bridge"])
+            connection.commit()
     except Exception as err:
         _failed(db, err)
 
@@ -714,6 +715,7 @@ def export_postgres(databases, prices, state_dir, series_host, now_s, connect, f
     state = load_json(state_path)
     rate = exchange_rate(state_dir, now_s, fetch)
     ok = True
+    exported = []
     for db, path in map(parse_db, databases):
         key = os.path.abspath(path)
         try:
@@ -722,15 +724,19 @@ def export_postgres(databases, prices, state_dir, series_host, now_s, connect, f
             connection = connect()
             try:
                 write_rows(connection, rows)
-                state[key] = entry
-                save_json(state_path, state)
-                mark_bridge_sessions(db, path, connection)
             finally:
                 # Without a commit this rolls back.
                 connection.close()
+            state[key] = entry
+            save_json(state_path, state)
+            exported.append((db, path))
         except Exception as err:  # one database must not stop the others
             _failed(db, err)
             ok = False
+    # Only now, so that a step that hangs until the run is stopped can't keep
+    # any database's usage rows or heartbeat from being written.
+    for db, path in exported:
+        mark_bridge_sessions(db, path, connect)
     return ok
 
 
