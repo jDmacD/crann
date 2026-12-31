@@ -591,6 +591,9 @@ class FakeDatabase:
         self.rows = {}  # table -> [values]
         self.statements = []
         self.fail = None  # a db name whose writes fail
+        self.has_kinds = True  # opencode_session_kind exists
+        self.kinds = {}  # session_id -> kind
+        self.fail_kinds = False
 
     def connect(self):
         return FakeConnection(self)
@@ -602,12 +605,21 @@ class FakeConnection:
         self.tags = {t: dict(v) for t, v in database.tags.items()}
         self.rows = []
         self.names = set()
+        self.kinds = {}
 
     def cursor(self):
         return contextlib.nullcontext(self)
 
     def execute(self, sql, params):
         self.database.statements.append(sql)
+        if sql == ou.SESSION_KIND_EXISTS:
+            self.found = [(self.database.has_kinds,)]
+            return
+        if sql == ou.SESSION_KIND_INSERT:
+            if self.database.fail_kinds:
+                raise OSError("permission denied")
+            self.kinds.setdefault(*params)
+            return
         table = re.search(r'(?:INTO|FROM) "(\w+)"', sql).group(1)
         stored = self.tags.setdefault(table, {})
         ident, *values = params
@@ -620,6 +632,9 @@ class FakeConnection:
     def fetchall(self):
         return self.found
 
+    def fetchone(self):
+        return self.found[0]
+
     def executemany(self, sql, rows):
         self.database.statements.append(sql)
         if self.database.fail in self.names:
@@ -630,6 +645,9 @@ class FakeConnection:
         self.database.tags = self.tags
         for table, rows in self.rows:
             self.database.rows.setdefault(table, []).extend(rows)
+        self.rows = []
+        for session, kind in self.kinds.items():
+            self.database.kinds.setdefault(session, kind)
 
     def close(self):
         pass
@@ -793,6 +811,56 @@ class TwoDatabases(Case):
         ok, out = run()
         self.assertFalse(ok)
         self.assertIn("opencode.db: 3 match, 0 new, 1 mismatch", out)
+
+
+class BridgeSessions(Case):
+    """opencode_session_kind: the relay's bridge session."""
+
+    def setUp(self):
+        super().setUp()
+        sessions = (
+            ("ses_bridge", None, {"starship": "bridge"}),
+            ("ses_child", "ses_bridge", {"starship": "bridge"}),
+            ("ses_watch", None, {"starship": "watch", "group": "grafana/x"}),
+            ("ses_broken", None, None),
+        )
+        with self.connect() as c:
+            for sid, parent, metadata in sessions:
+                text = "{not json" if metadata is None else json.dumps(metadata)
+                c.execute("INSERT INTO session_v2 VALUES (?, ?, '2.5.1', ?, ?)", (sid, parent, SECRET, text))
+        self.add("msg_1", data(agent="captain"), session="ses_bridge")
+        self.database = FakeDatabase()
+
+    def send(self, now=NOW):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            ok = ou.export_postgres([self.db], PRICES, self.state, "troi", now, self.database.connect, fetch_ecb)
+        return ok, err.getvalue()
+
+    def test_only_the_bridge_session_is_marked_once(self):
+        self.assertEqual(self.send(), (True, ""))
+        self.assertEqual(self.send(NOW + 60), (True, ""))
+        self.assertEqual(self.database.kinds, {"ses_bridge": "bridge"})
+        # The agent name is as before.
+        agents = [values[4] for values in self.database.tags["opencode_usage_tag"].values()]
+        self.assertEqual(agents, ["captain"])
+
+    def test_a_missing_table_is_skipped_and_caught_up(self):
+        self.database.has_kinds = False
+        self.assertEqual(self.send(), (True, ""))
+        self.assertEqual(self.database.kinds, {})
+        self.database.has_kinds = True
+        # The session has nothing new to send by now.
+        self.assertEqual(self.send(NOW + 3600), (True, ""))
+        self.assertEqual(self.database.kinds, {"ses_bridge": "bridge"})
+
+    def test_a_failed_mark_keeps_the_usage_rows_and_state(self):
+        self.database.fail_kinds = True
+        ok, err = self.send()
+        self.assertTrue(ok)
+        self.assertIn("permission denied", err)
+        self.assertEqual(len(self.database.rows["opencode_usage"]), 1)
+        self.assertEqual(len(ou.load_json(os.path.join(self.state, "state.json"))), 1)
 
 
 class Runs(Case):
