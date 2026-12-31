@@ -8,7 +8,7 @@
     multiverse.url = "github:fzakaria/nixpkgs-multiverse?rev=12fa0edcd553c0b7acfc08b1c84942e8e1adf195";
 
     treefmt-nix = {
-      url = "github:numtide/treefmt-nix?rev=a6b1779a5e91ce6f4533c1dba3317c5f2d71510a";
+      url = "github:numtide/treefmt-nix?rev=92832c14a6cf82a569141f2b3399acf114c16d33";
       inputs.nixpkgs.follows = "nixpkgs";
     };
 
