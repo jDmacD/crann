@@ -4,6 +4,9 @@
 opencode_usage, opencode_cap, opencode_exporter). `report --days N` prints a
 JSON summary computed straight from the database.
 
+`report` sees only what OpenCode still holds: a deleted session or message is
+gone from it, while rows already exported stay.
+
 The database holds whole conversations. Only the columns and JSON paths named
 in MESSAGES_SQL are ever read: no titles, content or error text.
 
@@ -25,6 +28,9 @@ after its transaction commits. A run is stopped after 50 s, and one that finds
 another still writing exits 0 at once. `--series-host` fills the `host` tag: it names
 the series, not the machine. A row is one message per set of tags, so changing
 it (or a `--db` name) counts the last 27 days twice.
+
+It also records the relay's bridge session in opencode_session_kind, if that
+table exists, so that reports can tell it from sessions opened by hand.
 """
 
 import argparse
@@ -173,6 +179,23 @@ ORDER BY m.time_created, m.id
 """
 
 
+# The relay tags the session it delivers escalations to (relay.ts,
+# deliverToBridge). Only its ID is read.
+BRIDGE_SQL = """
+SELECT id FROM session_v2
+WHERE parent_id IS NULL
+  AND CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.starship') END = 'bridge'
+ORDER BY id
+"""
+
+# `--to postgres` only. The table is made by the catalogue, not by Telegraf; its
+# rows are keyed by session, so they apply to messages already stored.
+SESSION_KIND_EXISTS = "SELECT to_regclass('public.opencode_session_kind') IS NOT NULL"
+SESSION_KIND_INSERT = (
+    'INSERT INTO "opencode_session_kind" ("session_id", "kind") VALUES (%s, %s) ON CONFLICT DO NOTHING'
+)
+
+
 class UsageError(Exception):
     pass
 
@@ -186,8 +209,8 @@ def _number(value):
     return value if math.isfinite(value) else None
 
 
-def read_messages(path, updated_since, created_since):
-    """Finished assistant messages, as dicts."""
+def _read(path, sql, params=()):
+    """The rows of one read-only query."""
     uri = "file:" + urllib.parse.quote(os.path.abspath(path)) + "?mode=ro"
     try:
         conn = sqlite3.connect(uri, uri=True, timeout=BUSY_TIMEOUT_S)
@@ -197,12 +220,22 @@ def read_messages(path, updated_since, created_since):
             # surrogate pair must not stop the whole scan.
             conn.text_factory = lambda raw: raw.decode("utf-8", "replace")
             conn.execute("PRAGMA query_only = ON")
-            rows = conn.execute(MESSAGES_SQL, (updated_since, created_since)).fetchall()
+            return conn.execute(sql, params).fetchall()
         finally:
             conn.close()
     except sqlite3.Error as err:
         raise UsageError(f"{os.path.basename(path)}: {str(err)[:200]}") from None
+
+
+def read_messages(path, updated_since, created_since):
+    """Finished assistant messages, as dicts."""
+    rows = _read(path, MESSAGES_SQL, (updated_since, created_since))
     return [m for m in (_message(r) for r in rows) if m is not None]
+
+
+def read_bridge_sessions(path):
+    """IDs of the relay's bridge sessions, written as session_id is in usage rows."""
+    return [_plain(row["id"]) for row in _read(path, BRIDGE_SQL)]
 
 
 def _agent_label(row):
@@ -632,6 +665,29 @@ def write_rows(connection, rows):
     connection.commit()
 
 
+def mark_bridge_sessions(db, path, connect):
+    """Records which sessions are the relay's, on a connection of its own.
+
+    An error is only logged. Without the table nothing is written, and a later
+    run catches up.
+    """
+    try:
+        sessions = read_bridge_sessions(path)
+        if not sessions:
+            return
+        # Closing without a commit rolls back.
+        with contextlib.closing(connect()) as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(SESSION_KIND_EXISTS)
+                if not cursor.fetchone()[0]:
+                    return
+                for session in sessions:
+                    cursor.execute(SESSION_KIND_INSERT, [session, "bridge"])
+            connection.commit()
+    except Exception as err:
+        _failed(db, err)
+
+
 def pg_connect(password_file):
     """A connection as the PG* variables describe it."""
     # Only this route needs it.
@@ -659,6 +715,7 @@ def export_postgres(databases, prices, state_dir, series_host, now_s, connect, f
     state = load_json(state_path)
     rate = exchange_rate(state_dir, now_s, fetch)
     ok = True
+    exported = []
     for db, path in map(parse_db, databases):
         key = os.path.abspath(path)
         try:
@@ -672,9 +729,14 @@ def export_postgres(databases, prices, state_dir, series_host, now_s, connect, f
                 connection.close()
             state[key] = entry
             save_json(state_path, state)
+            exported.append((db, path))
         except Exception as err:  # one database must not stop the others
             _failed(db, err)
             ok = False
+    # Only now, so that a step that hangs until the run is stopped can't keep
+    # any database's usage rows or heartbeat from being written.
+    for db, path in exported:
+        mark_bridge_sessions(db, path, connect)
     return ok
 
 
