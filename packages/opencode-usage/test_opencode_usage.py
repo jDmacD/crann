@@ -610,7 +610,8 @@ class FakeConnection:
     def cursor(self):
         return contextlib.nullcontext(self)
 
-    def execute(self, sql, params):
+    # As psycopg's: a statement without placeholders takes no params.
+    def execute(self, sql, params=None):
         self.database.statements.append(sql)
         if sql == ou.SESSION_KIND_EXISTS:
             self.found = [(self.database.has_kinds,)]
@@ -831,11 +832,16 @@ class BridgeSessions(Case):
         self.add("msg_1", data(agent="captain"), session="ses_bridge")
         self.database = FakeDatabase()
 
-    def send(self, now=NOW):
+    def send(self, now=NOW, databases=None):
         err = io.StringIO()
+        specs = databases or [self.db]
         with contextlib.redirect_stderr(err):
-            ok = ou.export_postgres([self.db], PRICES, self.state, "troi", now, self.database.connect, fetch_ecb)
+            ok = ou.export_postgres(specs, PRICES, self.state, "troi", now, self.database.connect, fetch_ecb)
         return ok, err.getvalue()
+
+    def stored(self):
+        """(usage rows, heartbeats) committed."""
+        return tuple(len(self.database.rows[t]) for t in ("opencode_usage", "opencode_exporter"))
 
     def test_only_the_bridge_session_is_marked_once(self):
         self.assertEqual(self.send(), (True, ""))
@@ -849,18 +855,37 @@ class BridgeSessions(Case):
         self.database.has_kinds = False
         self.assertEqual(self.send(), (True, ""))
         self.assertEqual(self.database.kinds, {})
+        self.assertEqual(self.stored(), (1, 1))
         self.database.has_kinds = True
         # The session has nothing new to send by now.
         self.assertEqual(self.send(NOW + 3600), (True, ""))
         self.assertEqual(self.database.kinds, {"ses_bridge": "bridge"})
+        self.assertEqual(self.stored(), (1, 2))
 
     def test_a_failed_mark_keeps_the_usage_rows_and_state(self):
         self.database.fail_kinds = True
         ok, err = self.send()
         self.assertTrue(ok)
         self.assertIn("permission denied", err)
-        self.assertEqual(len(self.database.rows["opencode_usage"]), 1)
+        self.assertEqual(self.database.kinds, {})
+        self.assertEqual(self.stored(), (1, 1))
         self.assertEqual(len(ou.load_json(os.path.join(self.state, "state.json"))), 1)
+        # The state was kept, so the message isn't sent twice.
+        self.assertTrue(self.send(NOW + 3600)[0])
+        self.assertEqual(self.stored(), (1, 2))
+
+    def test_every_database_is_written_before_any_session_is_marked(self):
+        other = os.path.join(self.tmp.name, "decks.db")
+        with contextlib.closing(sqlite3.connect(self.db)) as source, contextlib.closing(sqlite3.connect(other)) as copy:
+            source.backup(copy)
+        self.database.fail_kinds = True
+        ok, err = self.send(databases=[self.db, f"decks.db={other}"])
+        self.assertTrue(ok)
+        self.assertEqual(err.count("permission denied"), 2)
+        self.assertEqual(self.stored(), (2, 2))
+        statements = self.database.statements
+        last_write = max(i for i, s in enumerate(statements) if s.startswith('INSERT INTO "opencode_exporter"'))
+        self.assertLess(last_write, statements.index(ou.SESSION_KIND_EXISTS))
 
 
 class Runs(Case):
