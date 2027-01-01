@@ -16,7 +16,9 @@
 # the read-only `watch_session`, which the relay refuses to any session not
 # running as that agent, and `new_session`, which hands over to a new session
 # and is for that agent's top-level sessions only. Give it an `ask` rule on
-# the agent: the relay itself asks nobody.
+# the agent: the relay itself asks nobody. With it comes
+# `archive_previous_session`, by which the new session archives the one that
+# handed over.
 #
 # With relay.reports.tokenFile it also serves GET /reports, a read-only feed
 # for a TV, under that token alone, and adds `post_report`.
