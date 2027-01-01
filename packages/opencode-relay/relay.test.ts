@@ -1674,6 +1674,16 @@ describe("archive_previous_session", () => {
     }
   });
 
+  test("a bridge session is refused by its metadata, with none recorded", async () => {
+    const { oc, st, call } = setup();
+    oc.details.ses_old.metadata = { starship: "bridge" };
+    expect(st.load().bridge).toBeFalsy();
+    const res = await call();
+    expect(res.error).toBe(true);
+    expect(res.text).toContain("is a bridge session");
+    expect(oc.archived).toEqual([]);
+  });
+
   test("a busy session or one with a running descendant is refused", async () => {
     const { oc, call } = setup();
     oc.active = ["ses_new", "ses_old"];
