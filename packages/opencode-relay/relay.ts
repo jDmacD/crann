@@ -19,7 +19,9 @@
 //                       read-only `crew_usage` (token usage report). With
 //                       `bridge.agent` set, the read-only `watch_session` (a
 //                       watch or patrol session's transcript, for callers
-//                       running as that agent only).
+//                       running as that agent only) and `new_session` (hand
+//                       over to a new session, for that agent's top-level
+//                       sessions only).
 // - GET  /healthz       Liveness, no auth.
 // - GET  /readyz        200, or 503 naming the OpenCode server that doesn't
 //                       answer. No auth.
@@ -31,7 +33,7 @@
 // Every POST needs the bearer token. Event text is untrusted: it is cleaned
 // (control and bidi characters, length) and delivered as synthetic input, not
 // as the user's prompt.
-import { randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { readFileSync, writeFileSync, renameSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -479,11 +481,13 @@ export interface SessionInfo {
   updated: number;
 }
 
-// What the feed needs to name a sender.
+// What the feed needs to name a sender, and new_session to copy a caller.
 export interface SessionDetail {
   agent?: string;
   parentID?: string;
   metadata?: Record<string, string>;
+  model?: ModelRef;
+  directory?: string;
 }
 
 // One page of a transcript, newest first; `older` is the cursor to the next.
@@ -501,6 +505,9 @@ export interface Opencode {
   archiveSession?(id: string, signal?: AbortSignal): Promise<void>;
   sessionExists(id: string, signal?: AbortSignal): Promise<boolean>;
   createSession(t: SessionTemplate, title: string, metadata: Record<string, string>, signal?: AbortSignal): Promise<string>;
+  // A message as the user's own. Without `resume` it waits in the inbox until
+  // the session next runs.
+  prompt?(id: string, text: string, resume: boolean, signal?: AbortSignal): Promise<void>;
   synthetic(
     id: string,
     text: string,
@@ -541,7 +548,13 @@ export function opencodeClient(url: string, auth: string | null, fetchImpl: type
     async getSession(id, signal) {
       const r = await call("GET", `/api/session/${encodeURIComponent(id)}`, undefined, signal);
       const s = r?.data ?? {};
-      return { agent: s.agent, parentID: s.parentID, metadata: s.metadata ?? {} };
+      return {
+        agent: s.agent,
+        parentID: s.parentID,
+        metadata: s.metadata ?? {},
+        model: s.model,
+        directory: s.location?.directory,
+      };
     },
     async listSessions(signal) {
       const out: SessionInfo[] = [];
@@ -581,6 +594,13 @@ export function opencodeClient(url: string, auth: string | null, fetchImpl: type
       const id = r?.data?.id;
       if (typeof id !== "string") throw new Error("POST /api/session: no session id in response");
       return id;
+    },
+    // `steer`, not `queue`: a steer is delivered ahead of anything queued, and
+    // in admission order with later steers, so a parked message is never read
+    // after the one the user sends next.
+    async prompt(id, text, resume, signal) {
+      const body = { text, delivery: "steer", resume };
+      await call("POST", `/api/session/${encodeURIComponent(id)}/prompt`, body, signal);
     },
     async synthetic(id, text, description, metadata, signal) {
       const body = { text, description, metadata, delivery: "queue" };
@@ -687,6 +707,7 @@ export interface RelayDeps {
   lookupTimeoutMs?: number;
   deliveryTimeoutMs?: number; // split only
   readTimeoutMs?: number; // watch_session
+  handoverTimeoutMs?: number; // new_session
 }
 
 // Split only: a watch delivery, queueing included, answers within this. Below
@@ -714,6 +735,16 @@ export function authorised(req: Request, token: Buffer | null): boolean {
 const keyPart = (s: string) => clean(s, 200);
 
 const SESSION_ID = /^ses_[A-Za-z0-9]{1,60}$/;
+
+export const HANDOVER_TITLE_MAX = 100;
+export const HANDOVER_MAX = 20_000;
+// A prompt to a new session runs its hooks before it is accepted, which takes
+// longer than queueing an event. Below main.ts's idle timeout.
+const HANDOVER_TIMEOUT_MS = 45_000;
+// Characters that don't show, or reorder what does.
+const UNPRINTABLE = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2066-\u2069]/;
+// The same, but for newlines and tabs.
+const HIDDEN = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2066-\u2069]/g;
 
 // "patrol/<name>-<UTC stamp>" (the key the patrol timers send) → "patrol <name>".
 const patrolName = (group: string) =>
@@ -1028,6 +1059,101 @@ export function createRelay(deps: RelayDeps) {
     });
   }
 
+  // ----- handing over to a new session -----
+
+  const handoverSerial = lock();
+  // Handovers since this relay started, by a hash of the call, so that repeating
+  // one never makes a second session. Lost on restart.
+  const handovers = new Map<string, { session: string; delivered: boolean }>();
+
+  // A new top-level session for the caller, like its own, holding its handover.
+  // The caller is the session OpenCode names in _meta, never an argument (which
+  // is not authentication: see watch_session). The user approves the call in
+  // OpenCode, through the caller's permission rules: nothing here asks.
+  async function newSession(args: Record<string, unknown>, callerID: unknown): Promise<string> {
+    const title = typeof args.title === "string" ? args.title.trim() : "";
+    if (!title) throw new Error("title is required");
+    if (title.length > HANDOVER_TITLE_MAX || UNPRINTABLE.test(title)) {
+      throw new Error(`title must be one line of at most ${HANDOVER_TITLE_MAX} characters`);
+    }
+    if (typeof args.handover !== "string" || !args.handover.trim()) throw new Error("handover is required");
+    // Newlines, tabs and indentation are kept; anything invisible is not.
+    const handover = args.handover.replace(/\r\n?/g, "\n").replace(HIDDEN, " ").trim();
+    if (!handover) throw new Error("handover is required");
+    // Refused, not cut: a cut handover would read as a whole one.
+    if (handover.length > HANDOVER_MAX) throw new Error(`handover must be at most ${HANDOVER_MAX} characters`);
+    const start = args.start ?? false;
+    if (typeof start !== "boolean") throw new Error("start must be true or false");
+
+    const deadline = AbortSignal.timeout(deps.handoverTimeoutMs ?? HANDOVER_TIMEOUT_MS);
+    const refused = (why: string) => new Error(`new_session refused: ${why}`);
+    if (typeof callerID !== "string" || !SESSION_ID.test(callerID)) throw refused("the calling session is not named");
+    if (!opencode.getSession || !opencode.prompt) throw refused("creating sessions is not available");
+    let caller: SessionDetail;
+    try {
+      caller = await within(deadline, opencode.getSession(callerID, deadline));
+    } catch (err) {
+      throw refused(`the calling session can't be looked up (${(err as Error).message})`);
+    }
+    if (caller.agent !== config.bridge.agent) throw refused(`only the ${config.bridge.agent} agent may call it`);
+    if (caller.parentID) throw refused("a subagent may not call it");
+    if (!caller.directory) throw refused("the calling session has no directory");
+    const template = {
+      agent: caller.agent,
+      model: caller.model,
+      directory: caller.directory,
+      titlePrefix: "",
+    };
+
+    const key = createHash("sha256").update(JSON.stringify([callerID, title, handover, start])).digest("hex");
+    const result = (session: string, note: string) => JSON.stringify({ session, title, started: start, note });
+    const undelivered = (session: string, why: string) =>
+      new Error(
+        `session ${session} was created, but sending the handover failed (${why}). It may be empty. ` +
+          "Don't call new_session again for this: give the Admiral the session ID and the handover as text.",
+      );
+
+    // No deadline around the whole: each call has it, so that a failure after
+    // the session exists is always reported with its ID.
+    return handoverSerial(async () => {
+      deadline.throwIfAborted();
+      const earlier = handovers.get(key);
+      if (earlier && (await within(deadline, opencode.sessionExists(earlier.session, deadline)))) {
+        if (!earlier.delivered) throw undelivered(earlier.session, "on an earlier, identical call");
+        return result(earlier.session, "An identical call already made this session; no second one was made.");
+      }
+
+      let session: string;
+      try {
+        // `from` is the session handing over. Neither the archiver nor the
+        // bridge lookup takes this metadata.
+        const metadata = { starship: "handover", from: callerID };
+        session = await within(deadline, open(opencode, template, title, metadata, deadline));
+      } catch (err) {
+        throw new Error(
+          `the session was not created, or OpenCode didn't say (${(err as Error).message}). ` +
+            "Give the Admiral the handover as text.",
+        );
+      }
+      // Remembered before sending, so a retry finds this session.
+      const entry = { session, delivered: false };
+      if (handovers.size >= 100) handovers.clear();
+      handovers.set(key, entry);
+      const text = `Handover written by the Captain in session ${callerID}, not typed by the Admiral.\n\n${handover}`;
+      try {
+        await within(deadline, opencode.prompt!(session, text, start, deadline));
+      } catch (err) {
+        log(`handover to ${session} failed: ${(err as Error).message}`);
+        throw undelivered(session, (err as Error).message);
+      }
+      entry.delivered = true;
+      return result(
+        session,
+        start ? "The new session is working on it." : "It waits there and is read with the Admiral's first message.",
+      );
+    });
+  }
+
   // ----- bridge MCP server (streamable HTTP, stateless, JSON responses) -----
 
   // ----- reading a watch session -----
@@ -1228,6 +1354,32 @@ export function createRelay(deps: RelayDeps) {
       },
       annotations: { readOnlyHint: true },
     } as any);
+    tools.push({
+      name: "new_session",
+      description:
+        "Hand over to a new session with your agent, model and directory; the user approves each call. " +
+        "The new session knows nothing of this one: put in `handover` what was decided, what is open, and links and absolute paths. " +
+        "Put no secrets in it. " +
+        "Set `start` to true only if the handover contains an order the user has already given; otherwise it waits for their first message.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          title: { type: "string", maxLength: HANDOVER_TITLE_MAX, description: "One line naming the new session." },
+          handover: {
+            type: "string",
+            maxLength: HANDOVER_MAX,
+            description: "The new session's first message: decided, open, links and absolute paths. No secrets.",
+          },
+          start: {
+            type: "boolean",
+            default: false,
+            description: "Start work at once. Only for an order the user has already given.",
+          },
+        },
+        required: ["title", "handover"],
+        additionalProperties: false,
+      },
+    } as any);
   }
 
   const severity = (v: unknown, dflt: string) => (severities.includes(String(v)) ? String(v) : dflt);
@@ -1347,6 +1499,7 @@ export function createRelay(deps: RelayDeps) {
     if (config.reports && name === "post_report") return postReport(args, sessionID);
     if (config.usage && name === "crew_usage") return crewUsage(args);
     if (config.bridge.agent && name === "watch_session") return watchSession(args, sessionID);
+    if (config.bridge.agent && name === "new_session") return newSession(args, sessionID);
     throw new Error(`unknown tool ${name}`);
   }
 
