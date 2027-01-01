@@ -1106,8 +1106,10 @@ export function createRelay(deps: RelayDeps) {
   async function archivePreviousSession(callerID: unknown): Promise<string> {
     const deadline = AbortSignal.timeout(deps.readTimeoutMs ?? 8000);
     const refused = (why: string) => new Error(`archive_previous_session refused: ${why}`);
-    const { getSession, activeSessions, archiveSession } = opencode;
-    if (!getSession || !activeSessions || !archiveSession) throw refused("archiving sessions is not available");
+    // Called on the client, not taken off it: a method may use `this`.
+    if (!opencode.getSession || !opencode.activeSessions || !opencode.archiveSession) {
+      throw refused("archiving sessions is not available");
+    }
     const caller = await handoverCaller("archive_previous_session", callerID, deadline);
     const target = caller.metadata?.starship === "handover" ? caller.metadata.from : undefined;
     if (!target || !SESSION_ID.test(target)) throw refused("this session was not handed over from another one");
@@ -1117,7 +1119,7 @@ export function createRelay(deps: RelayDeps) {
     // null: no such session.
     const lookup = async (id: string) => {
       try {
-        return await within(deadline, getSession(id, deadline));
+        return await within(deadline, opencode.getSession!(id, deadline));
       } catch (err) {
         if (err instanceof OpencodeError && (err.status === 404 || err.status === 400)) return null;
         throw refused(`session ${id} can't be looked up (${(err as Error).message})`);
@@ -1140,7 +1142,7 @@ export function createRelay(deps: RelayDeps) {
     if (previous.archived) return done("It was already archived.");
 
     const later = "Nothing was interrupted: try again at the end of the order.";
-    for (const running of await within(deadline, activeSessions(deadline))) {
+    for (const running of await within(deadline, opencode.activeSessions(deadline))) {
       // Up from each running session, to find the target among its parents.
       let id: string | undefined = running;
       for (let depth = 0; id && depth < 10; depth++) {
@@ -1150,7 +1152,7 @@ export function createRelay(deps: RelayDeps) {
         id = (await lookup(id))?.parentID;
       }
     }
-    await within(deadline, archiveSession(target, deadline));
+    await within(deadline, opencode.archiveSession(target, deadline));
     log(`archived session ${target}, handed over to ${callerID}`);
     return done("Archived.");
   }
