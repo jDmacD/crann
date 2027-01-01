@@ -180,7 +180,7 @@ class Export(Case):
             self.assertIn("billing=prepaid", line)
         # 1000 in, 600 out, 20000 cache read, 2000 cache write (at the input rate)
         prices = [float(x.split(",list_usd=")[1].split(",")[0]) for x in (deepseek, kimi)]
-        self.assertAlmostEqual(prices[0], 0.00145)
+        self.assertAlmostEqual(prices[0], 0.00087)
         self.assertAlmostEqual(prices[1], 0.016)
         self.assertIn("price_known=false", unknown)
         self.assertNotIn("usd=", unknown.replace("eur_per_usd=", ""))
@@ -445,8 +445,8 @@ class Report(Case):
         self.add("m4", data(provider="vercel", model="moonshotai/kimi-k3.1-pro"))
         self.add("m5", data(provider="vercel", model="moonshotai/new"))
         r = ou.report([self.db], PRICES, self.state, 1, NOW, fetch_ecb)
-        # (0.00145 + 0.016) USD at 0.8; Claude's and Mistral's are as they were.
-        self.assertEqual(r["totals"], before | {"vercel_allowance_used_eur": 0.014})
+        # (0.00087 + 0.016) USD at 0.8; Claude's and Mistral's are as they were.
+        self.assertEqual(r["totals"], before | {"vercel_allowance_used_eur": 0.0135})
         self.assertEqual((before["claude_api_equivalent_eur"], before["mistral_spend_eur"]), (0.012, 0.4))
         unknown = next(x for x in r["rows"] if x["model"] == "vercel/moonshotai/new")
         self.assertEqual((unknown["billing"], unknown["unpriced_messages"]), ("prepaid", 1))

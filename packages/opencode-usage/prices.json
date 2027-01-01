@@ -1,5 +1,5 @@
 {
-  "comment": "USD per million tokens, from the official pricing pages as of 2026-12-25. An entry applies from effective_from; messages older than a model's first entry use that first entry. Add a new entry (don't edit an old one) when a price changes. Claude cache_write is the 5-minute cache rate. Reasoning tokens are billed at the output rate. The vercel entries are from models.dev on 2027-01-01, not yet checked against Vercel's list prices; Token Pass is prepaid, so their amounts are allowance used at list price. mistral-small-2603 has no official cache-read price (not found), so it has none here: Mistral spend is the cost OpenCode recorded, and only list_usd is affected.",
+  "comment": "USD per million tokens, from the official pricing pages as of 2026-12-25. An entry applies from effective_from; messages older than a model's first entry use that first entry. Add a new entry (don't edit an old one) when a price changes. Claude cache_write is the 5-minute cache rate. Reasoning tokens are billed at the output rate. The vercel entries are Vercel's Token Pass list prices, read 2027-01-01 (https://vercel.com/docs/ai-gateway/token-pass, List price); Token Pass is prepaid, so their amounts are allowance used at list price. mistral-small-2603 has no official cache-read price (not found), so it has none here: Mistral spend is the cost OpenCode recorded, and only list_usd is affected.",
   "models": {
     "claude-agent/opus": [
       { "effective_from": "2026-12-25", "input": 4, "output": 20, "cache_read": 0.2, "cache_write": 5 }
@@ -30,7 +30,7 @@
       { "effective_from": "2026-12-25", "input": 0.15, "output": 0.6 }
     ],
     "vercel/deepseek/deepseek-v4.1-flash-1214": [
-      { "effective_from": "2027-01-01", "input": 0.25, "output": 1, "cache_read": 0.005 }
+      { "effective_from": "2027-01-01", "input": 0.15, "output": 0.6, "cache_read": 0.003 }
     ],
     "vercel/moonshotai/kimi-k3.1-pro": [
       { "effective_from": "2027-01-01", "input": 2, "output": 10, "cache_read": 0.2 }
