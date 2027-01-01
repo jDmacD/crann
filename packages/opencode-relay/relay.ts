@@ -21,7 +21,8 @@
 //                       watch or patrol session's transcript, for callers
 //                       running as that agent only) and `new_session` (hand
 //                       over to a new session, for that agent's top-level
-//                       sessions only).
+//                       sessions only) with `archive_previous_session` (the new
+//                       session archives the one that handed over).
 // - GET  /healthz       Liveness, no auth.
 // - GET  /readyz        200, or 503 naming the OpenCode server that doesn't
 //                       answer. No auth.
@@ -488,6 +489,8 @@ export interface SessionDetail {
   metadata?: Record<string, string>;
   model?: ModelRef;
   directory?: string;
+  title?: string;
+  archived?: boolean;
 }
 
 // One page of a transcript, newest first; `older` is the cursor to the next.
@@ -503,6 +506,8 @@ export interface Opencode {
   getSession?(id: string, signal?: AbortSignal): Promise<SessionDetail>;
   listSessions?(signal?: AbortSignal): Promise<SessionInfo[]>;
   archiveSession?(id: string, signal?: AbortSignal): Promise<void>;
+  // IDs of the sessions whose agent is running now, children included.
+  activeSessions?(signal?: AbortSignal): Promise<string[]>;
   sessionExists(id: string, signal?: AbortSignal): Promise<boolean>;
   createSession(t: SessionTemplate, title: string, metadata: Record<string, string>, signal?: AbortSignal): Promise<string>;
   // A message as the user's own. Without `resume` it waits in the inbox until
@@ -554,7 +559,15 @@ export function opencodeClient(url: string, auth: string | null, fetchImpl: type
         metadata: s.metadata ?? {},
         model: s.model,
         directory: s.location?.directory,
+        title: s.title,
+        archived: s.time?.archived ? true : undefined,
       };
+    },
+    async activeSessions(signal) {
+      const r = await call("GET", "/api/session/active", undefined, signal);
+      // Never read an odd answer as "nothing is running".
+      if (!r?.data || typeof r.data !== "object") throw new Error("unexpected active sessions from OpenCode");
+      return Object.keys(r.data);
     },
     async listSessions(signal) {
       const out: SessionInfo[] = [];
@@ -1066,6 +1079,80 @@ export function createRelay(deps: RelayDeps) {
   // one never makes a second session. Lost on restart.
   const handovers = new Map<string, { session: string; delivered: boolean }>();
 
+  // Who may call new_session and archive_previous_session: a top-level session
+  // of the bridge agent that isn't a watch. Anything that can't be checked is
+  // refused.
+  async function handoverCaller(tool: string, callerID: unknown, deadline: AbortSignal): Promise<SessionDetail> {
+    const refused = (why: string) => new Error(`${tool} refused: ${why}`);
+    if (typeof callerID !== "string" || !SESSION_ID.test(callerID)) throw refused("the calling session is not named");
+    if (!opencode.getSession) throw refused("looking up sessions is not available");
+    let caller: SessionDetail;
+    try {
+      caller = await within(deadline, opencode.getSession(callerID, deadline));
+    } catch (err) {
+      throw refused(`the calling session can't be looked up (${(err as Error).message})`);
+    }
+    if (caller.agent !== config.bridge.agent) throw refused(`only the ${config.bridge.agent} agent may call it`);
+    if (caller.parentID) throw refused("a subagent may not call it");
+    // A watch reads untrusted event text, whatever agent it has been switched to.
+    if (caller.metadata?.starship === "watch") throw refused("a watch session may not call it");
+    return caller;
+  }
+
+  // Archives the session that handed over to the caller, and no other: the
+  // target comes from the caller's metadata, never from an argument. Archiving
+  // hides a session from lists and stops nothing, so a busy one is refused
+  // rather than hidden while it works.
+  async function archivePreviousSession(callerID: unknown): Promise<string> {
+    const deadline = AbortSignal.timeout(deps.readTimeoutMs ?? 8000);
+    const refused = (why: string) => new Error(`archive_previous_session refused: ${why}`);
+    const { getSession, activeSessions, archiveSession } = opencode;
+    if (!getSession || !activeSessions || !archiveSession) throw refused("archiving sessions is not available");
+    const caller = await handoverCaller("archive_previous_session", callerID, deadline);
+    const target = caller.metadata?.starship === "handover" ? caller.metadata.from : undefined;
+    if (!target || !SESSION_ID.test(target)) throw refused("this session was not handed over from another one");
+    if (target === callerID) throw refused("the previous session is this one");
+    if (target === state.load().bridge) throw refused(`${target} is the bridge session`);
+
+    // null: no such session.
+    const lookup = async (id: string) => {
+      try {
+        return await within(deadline, getSession(id, deadline));
+      } catch (err) {
+        if (err instanceof OpencodeError && (err.status === 404 || err.status === 400)) return null;
+        throw refused(`session ${id} can't be looked up (${(err as Error).message})`);
+      }
+    };
+    const previous = await lookup(target);
+    if (!previous) throw refused(`${target} doesn't exist`);
+    if (previous.metadata?.starship === "watch") throw refused(`${target} is a watch session`);
+    if (previous.parentID) throw refused(`${target} is a child session`);
+    if (previous.agent !== config.bridge.agent) throw refused(`${target} is not a ${config.bridge.agent} session`);
+    const done = (note: string) =>
+      JSON.stringify({
+        session: target,
+        title: previous.title,
+        archived: true,
+        note: `${note} Nothing was deleted: PATCH /api/session/${target} with archived=false restores it.`,
+      });
+    if (previous.archived) return done("It was already archived.");
+
+    const later = "Nothing was interrupted: try again at the end of the order.";
+    for (const running of await within(deadline, activeSessions(deadline))) {
+      // Up from each running session, to find the target among its parents.
+      let id: string | undefined = running;
+      for (let depth = 0; id && depth < 10; depth++) {
+        if (id === target) {
+          throw refused(`${target} ${running === target ? "is busy" : "has a running child session"}. ${later}`);
+        }
+        id = (await lookup(id))?.parentID;
+      }
+    }
+    await within(deadline, archiveSession(target, deadline));
+    log(`archived session ${target}, handed over to ${callerID}`);
+    return done("Archived.");
+  }
+
   // A new top-level session for the caller, like its own, holding its handover.
   // The caller is the session OpenCode names in _meta, never an argument (which
   // is not authentication: see watch_session). The user approves the call in
@@ -1087,18 +1174,8 @@ export function createRelay(deps: RelayDeps) {
 
     const deadline = AbortSignal.timeout(deps.handoverTimeoutMs ?? HANDOVER_TIMEOUT_MS);
     const refused = (why: string) => new Error(`new_session refused: ${why}`);
-    if (typeof callerID !== "string" || !SESSION_ID.test(callerID)) throw refused("the calling session is not named");
-    if (!opencode.getSession || !opencode.prompt) throw refused("creating sessions is not available");
-    let caller: SessionDetail;
-    try {
-      caller = await within(deadline, opencode.getSession(callerID, deadline));
-    } catch (err) {
-      throw refused(`the calling session can't be looked up (${(err as Error).message})`);
-    }
-    if (caller.agent !== config.bridge.agent) throw refused(`only the ${config.bridge.agent} agent may call it`);
-    if (caller.parentID) throw refused("a subagent may not call it");
-    // A watch reads untrusted event text, whatever agent it has been switched to.
-    if (caller.metadata?.starship === "watch") throw refused("a watch session may not call it");
+    if (!opencode.prompt) throw refused("creating sessions is not available");
+    const caller = await handoverCaller("new_session", callerID, deadline);
     if (!caller.directory) throw refused("the calling session has no directory");
     const template = {
       agent: caller.agent,
@@ -1129,7 +1206,7 @@ export function createRelay(deps: RelayDeps) {
       try {
         // `from` is the session handing over. Neither the archiver nor the
         // bridge lookup takes this metadata.
-        const metadata = { starship: "handover", from: callerID };
+        const metadata = { starship: "handover", from: callerID as string };
         session = await within(deadline, open(opencode, template, title, metadata, deadline));
       } catch (err) {
         throw new Error(
@@ -1384,6 +1461,13 @@ export function createRelay(deps: RelayDeps) {
         additionalProperties: false,
       },
     } as any);
+    tools.push({
+      name: "archive_previous_session",
+      description:
+        "Archive the session that handed over to this one, to keep the session list clean. " +
+        "Refused while that session or a child of it is running; nothing is interrupted or deleted, and it can be restored.",
+      inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    } as any);
   }
 
   const severity = (v: unknown, dflt: string) => (severities.includes(String(v)) ? String(v) : dflt);
@@ -1504,6 +1588,7 @@ export function createRelay(deps: RelayDeps) {
     if (config.usage && name === "crew_usage") return crewUsage(args);
     if (config.bridge.agent && name === "watch_session") return watchSession(args, sessionID);
     if (config.bridge.agent && name === "new_session") return newSession(args, sessionID);
+    if (config.bridge.agent && name === "archive_previous_session") return archivePreviousSession(sessionID);
     throw new Error(`unknown tool ${name}`);
   }
 

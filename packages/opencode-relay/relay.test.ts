@@ -1572,3 +1572,149 @@ describe("new_session", () => {
     expect(archived).toEqual(["ses_w"]);
   });
 });
+
+describe("archive_previous_session", () => {
+  class Server extends FakeOpencode {
+    details: Record<string, any> = {
+      ses_new: { agent: "captain", metadata: { starship: "handover", from: "ses_old" } },
+      ses_old: { agent: "captain", title: "Old order", metadata: {} },
+    };
+    active: string[] = ["ses_new"];
+    archived: string[] = [];
+    broken = "";
+    failActive = false;
+    failArchive = false;
+    async getSession(id: string) {
+      if (id === this.broken) throw new OpencodeError(500, "lookup boom");
+      const found = this.details[id];
+      if (!found) throw new OpencodeError(404, "not found");
+      return found;
+    }
+    async activeSessions() {
+      if (this.failActive) throw new Error("active boom");
+      return this.active;
+    }
+    async archiveSession(id: string) {
+      if (this.failArchive) throw new Error("patch boom");
+      this.archived.push(id);
+    }
+  }
+
+  function setup() {
+    const dir = mkdtempSync(join(tmpdir(), "relay-archive-"));
+    const oc = new Server();
+    const st = new StateStore(join(dir, "state.json"));
+    const plain = config(join(dir, "state.json"));
+    const r = createRelay({
+      config: { ...plain, bridge: { ...plain.bridge, agent: "captain" } },
+      opencode: oc,
+      state: st,
+      token: Buffer.from(TOKEN),
+      log: () => {},
+    });
+    const call = async (args: unknown = {}, caller: string | null = "ses_new") => {
+      const _meta = caller ? { "ai.opencode/sessionID": caller } : undefined;
+      const params = { name: "archive_previous_session", arguments: args, _meta };
+      const res = ((await (await r(post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/call", params }))).json()) as any).result;
+      return { error: !!res.isError, text: res.content[0].text as string };
+    };
+    return { r, oc, st, call };
+  }
+
+  test("offered with no arguments", async () => {
+    const { r } = setup();
+    const list = (await (await r(post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list" }))).json()) as any;
+    const tool = list.result.tools.find((t: any) => t.name === "archive_previous_session");
+    expect(tool.inputSchema.properties).toEqual({});
+  });
+
+  test("archives the session that handed over, whatever the arguments say", async () => {
+    const { oc, call } = setup();
+    const res = await call({ session: "ses_other" });
+    expect(res.error).toBe(false);
+    expect(JSON.parse(res.text)).toMatchObject({ session: "ses_old", title: "Old order", archived: true });
+    expect(res.text).toContain("archived=false");
+    expect(oc.archived).toEqual(["ses_old"]);
+  });
+
+  test("an archived session is a success and is left alone", async () => {
+    const { oc, call } = setup();
+    oc.details.ses_old.archived = true;
+    const res = await call();
+    expect(res.error).toBe(false);
+    expect(res.text).toContain("already archived");
+    expect(oc.archived).toEqual([]);
+  });
+
+  test("refuses callers and targets that don't qualify", async () => {
+    const handedOver = (from: string) => ({ agent: "captain", metadata: { starship: "handover", from } });
+    const cases: [string, (s: ReturnType<typeof setup>) => void, string | null?][] = [
+      ["not named", () => {}, null],
+      ["can't be looked up", () => {}, "ses_unknown"],
+      ["only the captain agent", ({ oc }) => (oc.details.ses_new.agent = "engineering")],
+      ["a subagent", ({ oc }) => (oc.details.ses_new.parentID = "ses_old")],
+      ["a watch session may not", ({ oc }) => (oc.details.ses_new.metadata.starship = "watch")],
+      ["not handed over", ({ oc }) => (oc.details.ses_new.metadata = {})],
+      ["not handed over", ({ oc }) => (oc.details.ses_new.metadata = { from: "ses_old" })],
+      ["not handed over", ({ oc }) => (oc.details.ses_new = handedOver("../ses_old"))],
+      ["is this one", ({ oc }) => (oc.details.ses_new = handedOver("ses_new"))],
+      ["is the bridge session", ({ st }) => st.save({ bridge: "ses_old", groups: {} })],
+      ["doesn't exist", ({ oc }) => delete oc.details.ses_old],
+      ["is a watch session", ({ oc }) => (oc.details.ses_old.metadata = { starship: "watch" })],
+      ["is a child session", ({ oc }) => (oc.details.ses_old.parentID = "ses_x")],
+      ["not a captain session", ({ oc }) => (oc.details.ses_old.agent = "build")],
+    ];
+    for (const [why, arrange, caller] of cases) {
+      const s = setup();
+      arrange(s);
+      const res = await s.call({}, caller === undefined ? "ses_new" : caller);
+      expect(res.error).toBe(true);
+      expect(res.text).toContain(why);
+      expect(s.oc.archived).toEqual([]);
+    }
+  });
+
+  test("a busy session or one with a running descendant is refused", async () => {
+    const { oc, call } = setup();
+    oc.active = ["ses_new", "ses_old"];
+    expect((await call()).text).toContain("is busy");
+    oc.details.ses_child = { parentID: "ses_old" };
+    oc.details.ses_grandchild = { parentID: "ses_child" };
+    oc.active = ["ses_new", "ses_grandchild"];
+    const res = await call();
+    expect(res.text).toContain("running child session");
+    expect(res.text).toContain("end of the order");
+    expect(oc.archived).toEqual([]);
+    oc.active = ["ses_new"];
+    expect((await call()).error).toBe(false);
+  });
+
+  test("a failed lookup, running list or PATCH is an error", async () => {
+    for (const [arrange, why] of [
+      [(oc: Server) => (oc.broken = "ses_old"), "lookup boom"],
+      [(oc: Server) => (oc.failActive = true), "active boom"],
+      [(oc: Server) => (oc.failArchive = true), "patch boom"],
+    ] as const) {
+      const { oc, call } = setup();
+      arrange(oc);
+      const res = await call();
+      expect(res.error).toBe(true);
+      expect(res.text).toContain(why);
+      expect(oc.archived).toEqual([]);
+    }
+  });
+
+  test("the client reads running sessions and title and archive state", async () => {
+    const f = (async (url: string) =>
+      Response.json(
+        url.endsWith("/api/session/active")
+          ? { data: { ses_a: { type: "running" } } }
+          : { data: { title: "T", time: { archived: 1 } } },
+      )) as unknown as typeof fetch;
+    const c = opencodeClient("http://oc", null, f);
+    expect(await c.activeSessions!()).toEqual(["ses_a"]);
+    expect(await c.getSession!("ses_a")).toMatchObject({ title: "T", archived: true });
+    const odd = opencodeClient("http://oc", null, (async () => Response.json({})) as unknown as typeof fetch);
+    await expect(odd.activeSessions!()).rejects.toThrow("unexpected");
+  });
+});
