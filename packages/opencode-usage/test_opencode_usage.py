@@ -169,6 +169,24 @@ class Export(Case):
             self.assertIn('eur_per_usd=0.8,rate_date="2026-12-24"', line)
         self.assertIn("billing=unknown", other)
 
+    def test_vercel_is_prepaid_and_priced_by_model(self):
+        self.add("m1", data(provider="vercel", model="deepseek/deepseek-v4.1-flash-1214"), age_s=30)
+        self.add("m2", data(provider="vercel", model="moonshotai/kimi-k3.1-pro"), age_s=20)
+        # The unpinned ID isn't in the price list.
+        self.add("m3", data(provider="vercel", model="deepseek/deepseek-v4.1-flash"), age_s=10)
+        lines = self.export()
+        deepseek, kimi, unknown = of(lines, "opencode_usage")
+        for line in (deepseek, kimi, unknown):
+            self.assertIn("billing=prepaid", line)
+        # 1000 in, 600 out, 20000 cache read, 2000 cache write (at the input rate)
+        prices = [float(x.split(",list_usd=")[1].split(",")[0]) for x in (deepseek, kimi)]
+        self.assertAlmostEqual(prices[0], 0.00145)
+        self.assertAlmostEqual(prices[1], 0.016)
+        self.assertIn("price_known=false", unknown)
+        self.assertNotIn("usd=", unknown.replace("eur_per_usd=", ""))
+        [health] = of(lines, "opencode_exporter")
+        self.assertIn("unknown_price_messages_24h=1i", health)
+
     def test_haiku_tiers_and_backdated_price(self):
         short = {"provider": "claude-agent", "model": "haiku", "has_tokens": True, "cost": None,
                  "input_tokens": 100_000, "output_tokens": 0, "reasoning_tokens": 0,
@@ -354,7 +372,9 @@ class Contract(Case):
         self.assertNotIn("resets_at", reading)
 
     def test_billing_values(self):
-        self.assertEqual(set(ou.BILLING.values()) | {"unknown"}, {"subscription", "payg", "local", "unknown"})
+        self.assertEqual(
+            set(ou.BILLING.values()) | {"unknown"}, {"subscription", "payg", "prepaid", "local", "unknown"}
+        )
 
 
 class Rate(Case):
@@ -408,11 +428,29 @@ class Report(Case):
         unknown = next(x for x in r["rows"] if x["model"] == "mistral/new")
         self.assertNotIn("eur", unknown)
         self.assertEqual(unknown["unpriced_messages"], 1)
-        self.assertEqual(r["totals"], {"claude_api_equivalent_eur": 0.024, "mistral_spend_eur": 0.4})
+        self.assertEqual(
+            r["totals"],
+            {"claude_api_equivalent_eur": 0.024, "mistral_spend_eur": 0.4, "vercel_allowance_used_eur": 0.0},
+        )
         self.assertEqual([c["window"] for c in r["caps"]], ["five_hour", "seven_day"])
         self.assertEqual(r["caps"][0]["age_s"], 60)
         self.assertFalse(r["caps"][0]["reset_passed"])
         self.assertFalse(os.path.exists(os.path.join(self.state, "state.json")))
+
+    def test_vercel_has_a_total_of_its_own(self):
+        self.add("m1", data())
+        self.add("m2", data(provider="mistral", model="mistral-large-4", cost=0.5))
+        before = ou.report([self.db], PRICES, self.state, 1, NOW, fetch_ecb)["totals"]
+        self.add("m3", data(provider="vercel", model="deepseek/deepseek-v4.1-flash-1214"))
+        self.add("m4", data(provider="vercel", model="moonshotai/kimi-k3.1-pro"))
+        self.add("m5", data(provider="vercel", model="moonshotai/new"))
+        r = ou.report([self.db], PRICES, self.state, 1, NOW, fetch_ecb)
+        # (0.00145 + 0.016) USD at 0.8; Claude's and Mistral's are as they were.
+        self.assertEqual(r["totals"], before | {"vercel_allowance_used_eur": 0.014})
+        self.assertEqual((before["claude_api_equivalent_eur"], before["mistral_spend_eur"]), (0.012, 0.4))
+        unknown = next(x for x in r["rows"] if x["model"] == "vercel/moonshotai/new")
+        self.assertEqual((unknown["billing"], unknown["unpriced_messages"]), ("prepaid", 1))
+        self.assertNotIn("eur", unknown)
 
     def test_without_a_rate_amounts_are_labelled_usd(self):
         self.add("m1", data())

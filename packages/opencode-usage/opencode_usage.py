@@ -90,7 +90,9 @@ DEFAULT_AGENTS = (None, "", "build", "watch")
 PATROL_STAMP = re.compile(r"-\d{8}T\d{4,6}Z?\Z", re.ASCII)
 PATROL_NAME = re.compile(r"[a-z0-9-]{1,40}")
 
-BILLING = {"claude-agent": "subscription", "mistral": "payg", "ollama": "local"}
+# "prepaid": Vercel Token Pass, a monthly allowance paid up front. Its amounts
+# are the list price of what was drawn from it, not money spent.
+BILLING = {"claude-agent": "subscription", "mistral": "payg", "ollama": "local", "vercel": "prepaid"}
 WINDOWS = ("five_hour", "seven_day")
 TOKEN_FIELDS = (
     "input_tokens",
@@ -826,8 +828,9 @@ def report(databases, prices, state_dir, days, now_s, fetch=_fetch):
     rate = exchange_rate(state_dir, now_s, fetch)
     rows = {}
     caps = {}
-    totals = {"claude_api_equivalent": 0.0, "mistral_spend": 0.0}
-    total_key = {"subscription": "claude_api_equivalent", "payg": "mistral_spend"}
+    # Three kinds of amount that are never added to each other.
+    totals = {"claude_api_equivalent": 0.0, "mistral_spend": 0.0, "vercel_allowance_used": 0.0}
+    total_key = {"subscription": "claude_api_equivalent", "payg": "mistral_spend", "prepaid": "vercel_allowance_used"}
     for _, path in map(parse_db, databases):
         for m in read_messages(path, read_since, read_since):
             for window, cap in m["caps"].items():
