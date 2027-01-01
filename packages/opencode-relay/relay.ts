@@ -1125,6 +1125,8 @@ export function createRelay(deps: RelayDeps) {
     };
     const previous = await lookup(target);
     if (!previous) throw refused(`${target} doesn't exist`);
+    // Its own metadata too, so this holds if the state file is lost.
+    if (previous.metadata?.starship === "bridge") throw refused(`${target} is a bridge session`);
     if (previous.metadata?.starship === "watch") throw refused(`${target} is a watch session`);
     if (previous.parentID) throw refused(`${target} is a child session`);
     if (previous.agent !== config.bridge.agent) throw refused(`${target} is not a ${config.bridge.agent} session`);
